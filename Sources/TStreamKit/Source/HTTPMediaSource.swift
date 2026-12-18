@@ -25,10 +25,12 @@ final class HTTPMediaSource: MediaSource {
 
     init(url: URL, headers: [String: String] = [:], credential: URLCredential? = nil,
          configuration: URLSessionConfiguration = .default,
-         followsGrowth: Bool = false) {
+         followsGrowth: Bool = false,
+         fetchesInChunks: Bool = false) {
         self.stream = HTTPByteStream(url: url, headers: headers, credential: credential,
                                      queue: queue, configuration: configuration,
-                                     followsGrowth: followsGrowth)
+                                     followsGrowth: followsGrowth,
+                                     fetchesInChunks: fetchesInChunks)
         pipeline.output = self
         pipeline.onFail = { [weak self] error in self?.fail(error) }
         stream.onData = { [weak self] data in self?.ingest(data) }

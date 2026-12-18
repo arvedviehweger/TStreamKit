@@ -102,6 +102,11 @@ final class TStreamSampleBufferPlayer: NSObject {
     /// The source has delivered its last byte, so running dry is the end of the
     /// recording rather than a reason to wait. On `renderQueue`.
     private var sourceFinished = false
+    /// Whether `onPlaybackEnded` has fired for the current position.
+    private var reportedEnd = false
+    /// Playback reached the end of the recording. Main thread, once (again
+    /// after a seek back).
+    var onPlaybackEnded: (() -> Void)?
     /// Waiting for data (true) and playing again (false), on the main thread.
     /// Only a recording reports this; a live stream never stalls the clock.
     var onBufferingChange: ((Bool) -> Void)?
@@ -218,7 +223,8 @@ final class TStreamSampleBufferPlayer: NSObject {
                      headers: [String: String] = [:],
                      credential: URLCredential? = nil,
                      timeshift: TStreamTimeshiftConfiguration? = nil,
-                     followsGrowingFile: Bool = false) {
+                     followsGrowingFile: Bool = false,
+                     isRecording: Bool = false) {
         // A downloaded recording is played straight off disk; `URLSession`
         // can't fetch `file:` URLs, and a local file needs no timeshift buffer
         // because it is already seekable end to end.
@@ -228,7 +234,8 @@ final class TStreamSampleBufferPlayer: NSObject {
             return
         }
         let http = HTTPMediaSource(url: url, headers: headers, credential: credential,
-                                   followsGrowth: followsGrowingFile)
+                                   followsGrowth: followsGrowingFile,
+                                   fetchesInChunks: isRecording || followsGrowingFile)
         if followsGrowingFile {
             self.init(source: http, timeshift: nil)
             enableRebuffering()
@@ -477,6 +484,20 @@ final class TStreamSampleBufferPlayer: NSObject {
         }
     }
 
+    /// On `renderQueue`. The recording has been read to its last byte and the
+    /// clock has passed the last frame: tell the host once.
+    private func checkForEnd() {
+        guard sourceFinished, !reportedEnd, !stopped, clockStarted, !discardingUntilSeek,
+              pendingVideoHead >= pendingVideo.count else { return }
+        // In the background the picture isn't decoded, so the last frame says
+        // nothing about where the sound has got to.
+        guard audioOnly || !videoSuspended else { return }
+        guard CMTimeCompare(synchronizer.currentTime(), latestPTS) >= 0 else { return }
+        reportedEnd = true
+        TStreamDiagnostics.log("sbplayer: reached the end")
+        DispatchQueue.main.async { [weak self] in self?.onPlaybackEnded?() }
+    }
+
     private func enableRebuffering() {
         rebuffersOnUnderrun = true
         startUnderrunTimer()
@@ -499,6 +520,7 @@ final class TStreamSampleBufferPlayer: NSObject {
     /// On `renderQueue`. Holds the clock once nothing received is left ahead of
     /// it, and lets it go again when there is `rebufferSeconds` of footage.
     private func checkUnderrun() {
+        checkForEnd()
         guard rebuffersOnUnderrun, !stopped, clockStarted, !discardingUntilSeek,
               !audioOnly, firstReceivedPTS != nil, source.isSeekable else { return }
         // With the picture off in the background no video is taken in, so its
@@ -584,6 +606,7 @@ final class TStreamSampleBufferPlayer: NSObject {
         // A seek shows its own spinner until the new position plays.
         if stalled { setStalled(false) }
         sourceFinished = false
+        reportedEnd = false
         discardingUntilSeek = true
     }
 

@@ -92,6 +92,7 @@ public struct TStreamPlayerView: View {
     private let headers: [String: String]
     private var credential: URLCredential?
     private var followsGrowingFile = false
+    private var isRecording = false
     private let autoPlay: Bool
     private var isPaused: Bool = false
     private var handle: TStreamPlayerHandle?
@@ -102,6 +103,7 @@ public struct TStreamPlayerView: View {
     private var onProgress: ((TimeInterval) -> Void)?
     private var onDuration: ((TimeInterval) -> Void)?
     private var onBuffering: ((Bool) -> Void)?
+    private var onEnded: (() -> Void)?
     private var timeshiftConfiguration: TStreamTimeshiftConfiguration?
     private var onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?
     private var isVideoSuspended = false
@@ -148,6 +150,14 @@ public struct TStreamPlayerView: View {
     public func onBuffering(_ handler: @escaping (Bool) -> Void) -> TStreamPlayerView {
         var copy = self
         copy.onBuffering = handler
+        return copy
+    }
+
+    /// A recording played to its end. Not called for a live stream, nor for a
+    /// recording still being written until it has finished and been caught up.
+    public func onEnded(_ handler: @escaping () -> Void) -> TStreamPlayerView {
+        var copy = self
+        copy.onEnded = handler
         return copy
     }
 
@@ -201,6 +211,16 @@ public struct TStreamPlayerView: View {
     /// the bytes available so far waits and continues instead of finishing, so a
     /// recording can be watched from the start while it runs. Call
     /// `TStreamPlayerHandle.endGrowingFile()` once it is complete.
+    /// The URL is a recording on a server rather than a live stream. It is
+    /// fetched as several ranges at once: tvheadend serves a file at about the
+    /// pace of one connection, which for HD is barely the bitrate. Needs a
+    /// server that honours `Range`; one that doesn't falls back to one request.
+    public func recording(_ value: Bool) -> TStreamPlayerView {
+        var copy = self
+        copy.isRecording = value
+        return copy
+    }
+
     public func followsGrowingFile(_ value: Bool) -> TStreamPlayerView {
         var copy = self
         copy.followsGrowingFile = value
@@ -277,12 +297,14 @@ public struct TStreamPlayerView: View {
     public var body: some View {
         _TStreamPlayerContainer(url: url, headers: headers, credential: credential,
                                 followsGrowingFile: followsGrowingFile,
+                                isRecording: isRecording,
                                 autoPlay: autoPlay,
                                 isPaused: isPaused, handle: handle, onError: onError,
                                 onReady: onReady, onAudioOnly: onAudioOnly,
                                 onAudioTracks: onAudioTracks, onProgress: onProgress,
                                 onDuration: onDuration,
                                 onBuffering: onBuffering,
+                                onEnded: onEnded,
                                 timeshiftConfiguration: timeshiftConfiguration,
                                 onTimeshiftStatus: onTimeshiftStatus,
                                 isVideoSuspended: isVideoSuspended,
@@ -300,6 +322,7 @@ private struct _TStreamPlayerContainer: View {
     let headers: [String: String]
     let credential: URLCredential?
     let followsGrowingFile: Bool
+    let isRecording: Bool
     let autoPlay: Bool
     let isPaused: Bool
     let handle: TStreamPlayerHandle?
@@ -310,6 +333,7 @@ private struct _TStreamPlayerContainer: View {
     let onProgress: ((TimeInterval) -> Void)?
     let onDuration: ((TimeInterval) -> Void)?
     let onBuffering: ((Bool) -> Void)?
+    let onEnded: (() -> Void)?
     let timeshiftConfiguration: TStreamTimeshiftConfiguration?
     let onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?
     let isVideoSuspended: Bool
@@ -330,12 +354,14 @@ private struct _TStreamPlayerContainer: View {
         .onAppear {
             model.configure(url: url, headers: headers, credential: credential,
                             followsGrowingFile: followsGrowingFile,
+                            isRecording: isRecording,
                             autoPlay: autoPlay,
                             onError: onError, onReady: onReady, onAudioOnly: onAudioOnly,
                             onAudioTracks: onAudioTracks,
                             onProgress: onProgress,
                             onDuration: onDuration,
                             onBuffering: onBuffering,
+                            onEnded: onEnded,
                             timeshift: timeshiftConfiguration,
                             onTimeshiftStatus: onTimeshiftStatus)
             handle?.player = model.player
@@ -367,6 +393,7 @@ private final class PlayerModel: ObservableObject {
 
     func configure(url: URL, headers: [String: String], credential: URLCredential?,
                    followsGrowingFile: Bool,
+                   isRecording: Bool,
                    autoPlay: Bool,
                    onError: ((TStreamError) -> Void)?, onReady: (() -> Void)?,
                    onAudioOnly: (() -> Void)?,
@@ -374,12 +401,14 @@ private final class PlayerModel: ObservableObject {
                    onProgress: ((TimeInterval) -> Void)?,
                    onDuration: ((TimeInterval) -> Void)?,
                    onBuffering: ((Bool) -> Void)?,
+                   onEnded: (() -> Void)?,
                    timeshift: TStreamTimeshiftConfiguration?,
                    onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?) {
         guard player == nil else { return }
         let player = TStreamSampleBufferPlayer(url: url, headers: headers,
                                                credential: credential, timeshift: timeshift,
-                                               followsGrowingFile: followsGrowingFile)
+                                               followsGrowingFile: followsGrowingFile,
+                                               isRecording: isRecording)
         player.onError = onError
         player.onReadyToPlay = { [weak self] in
             #if os(iOS) || os(macOS)
@@ -400,6 +429,7 @@ private final class PlayerModel: ObservableObject {
         player.onProgress = onProgress
         player.onDuration = onDuration
         player.onBufferingChange = onBuffering
+        player.onPlaybackEnded = onEnded
         player.onTimeshiftStatus = onTimeshiftStatus
         self.player = player
         if autoPlay { player.play() }

@@ -93,7 +93,17 @@ final class HTTPByteStream: NSObject {
     /// Sets whether the resource is still growing. Turning it off lets the
     /// stream run to the end of the file and finish.
     func setFollowsGrowth(_ value: Bool) {
-        queue.async { self.followsGrowth = value }
+        queue.async {
+            self.followsGrowth = value
+            // The writer is done, but the file may have grown since it was last
+            // looked at: read past the known end once more before finishing.
+            if !value, self.chunked, !self.stopped,
+               self.chunksInFlight.isEmpty, self.chunksReady.isEmpty {
+                self.growthPollPending = false
+                self.requestChunk(at: self.deliverOffset)
+                self.nextChunkOffset = self.deliverOffset + Self.chunkSize
+            }
+        }
     }
 
     /// On `queue`. Waits, then continues the stream after the last byte seen.
@@ -114,6 +124,38 @@ final class HTTPByteStream: NSObject {
             }
         }
     }
+
+    // MARK: Parallel chunks (recordings)
+    //
+    // tvheadend serves a file at roughly the pace of a single connection, and
+    // for an HD recording that is barely more than the bitrate: the buffer can
+    // never get ahead, and every hiccup stalls the picture. A resource with a
+    // length is therefore fetched as fixed-size ranges, several at a time, and
+    // handed on strictly in order. Live streams have no length and keep the
+    // single request.
+
+    /// Whether this stream fetches in chunks. Set by the first response that
+    /// reports a length, and kept from then on.
+    private var chunked = false
+    /// Chunks were not asked for (live TV, or a caller that wants one request),
+    /// or the server answered a chunk with the whole file because it ignores
+    /// `Range`: the stream stays a single request.
+    private var chunkingRefused = false
+    private static let chunkSize: Int64 = 1024 * 1024
+    private static let maxChunksInFlight = 4
+    /// Chunks requested or received but not yet handed on, at most.
+    private static let maxChunksAhead = 8
+    /// Next byte to hand on, and next chunk to ask for.
+    private var deliverOffset: Int64 = 0
+    private var nextChunkOffset: Int64 = 0
+    private var chunksInFlight: [Int64: URLSessionDataTask] = [:]
+    private var chunksReady: [Int64: Data] = [:]
+    private var chunkRetries: [Int64: Int] = [:]
+    private var growthPollPending = false
+    private var finishedChunked = false
+    /// For the throughput log.
+    private var chunkLogBytes: Int64 = 0
+    private var chunkLogSince = Date()
 
     /// Total length of the resource, learned from the first response. 0 until
     /// known, and a live stream never reports one. Written on `queue` but read
@@ -140,8 +182,10 @@ final class HTTPByteStream: NSObject {
          credential: URLCredential? = nil,
          queue: DispatchQueue,
          configuration: URLSessionConfiguration = .default,
-         followsGrowth: Bool = false) {
+         followsGrowth: Bool = false,
+         fetchesInChunks: Bool = false) {
         self.followsGrowth = followsGrowth
+        self.chunkingRefused = !fetchesInChunks
         self.httpURL = url
         self.httpHeaders = headers
         self.credential = credential
@@ -171,6 +215,16 @@ final class HTTPByteStream: NSObject {
     func seek(toByteOffset offset: Int64, completion: @escaping () -> Void) {
         queue.async {
             guard !self.stopped else { completion(); return }
+            if self.chunked {
+                self.resetChunks(at: max(0, offset))
+                self.paused = false
+                self.caughtUp = false
+                self.onReset?()
+                TStreamDiagnostics.log("source: seek to byte \(offset)")
+                self.fillChunks()
+                completion()
+                return
+            }
             self.dataTask?.cancel()
             self.dataTask = nil
             self.paused = false
@@ -252,6 +306,10 @@ final class HTTPByteStream: NSObject {
     /// decoder and the decoded-frame queues grow until the app is OOM-killed.
     func pause() {
         queue.async {
+            if self.chunked {
+                self.paused = true
+                return
+            }
             guard !self.stopped, !self.paused, let task = self.dataTask else { return }
             self.paused = true
             self.suspendedSince = Date()
@@ -264,6 +322,10 @@ final class HTTPByteStream: NSObject {
         queue.async {
             guard !self.stopped, self.paused else { return }
             self.paused = false
+            if self.chunked {
+                self.fillChunks()
+                return
+            }
             if let since = self.suspendedSince {
                 self.suspendedTotal += Date().timeIntervalSince(since)
                 self.suspendedSince = nil
@@ -295,10 +357,183 @@ final class HTTPByteStream: NSObject {
             self.onReset = nil
             self.dataTask?.cancel()
             self.dataTask = nil
+            for task in self.chunksInFlight.values { task.cancel() }
+            self.chunksInFlight.removeAll()
+            self.chunksReady.removeAll()
             // URLSession holds a strong reference to its delegate until it is
             // invalidated, so cancel it on the queue before any completion
             // callback can deliver buffered data after stop().
             self.session.invalidateAndCancel()
+        }
+    }
+
+    // MARK: - Chunks (on `queue`)
+
+    private func resetChunks(at offset: Int64) {
+        for task in chunksInFlight.values { task.cancel() }
+        chunksInFlight.removeAll()
+        chunksReady.removeAll()
+        chunkRetries.removeAll()
+        deliverOffset = offset
+        nextChunkOffset = offset
+        growthPollPending = false
+        finishedChunked = false
+        chunkLogBytes = 0
+        chunkLogSince = Date()
+    }
+
+    /// Ask for more chunks while there is room, within the known length.
+    private func fillChunks() {
+        guard chunked, !stopped, failure == nil, !paused else { return }
+        while chunksInFlight.count < Self.maxChunksInFlight,
+              chunksInFlight.count + chunksReady.count < Self.maxChunksAhead,
+              nextChunkOffset < length {
+            requestChunk(at: nextChunkOffset)
+            nextChunkOffset += Self.chunkSize
+        }
+        checkChunkEnd()
+    }
+
+    private func requestChunk(at offset: Int64) {
+        var request = URLRequest(url: httpURL)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        for (field, value) in httpHeaders {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        request.setValue("bytes=\(offset)-\(offset + Self.chunkSize - 1)", forHTTPHeaderField: "Range")
+        var task: URLSessionDataTask!
+        task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
+            self.queue.async {
+                self.handleChunk(at: offset, task: task, data: data, response: response, error: error)
+            }
+        }
+        chunksInFlight[offset] = task
+        task.resume()
+    }
+
+    private func handleChunk(at offset: Int64, task: URLSessionDataTask,
+                             data: Data?, response: URLResponse?, error: Error?) {
+        // A chunk dropped by a seek, a stop or an end found earlier.
+        guard chunked, !stopped, failure == nil, chunksInFlight[offset] === task else { return }
+        chunksInFlight[offset] = nil
+        if let error, (error as NSError).code != NSURLErrorCancelled {
+            let tries = (chunkRetries[offset] ?? 0) + 1
+            guard tries <= 3 else {
+                fail(.transport(error.localizedDescription))
+                return
+            }
+            chunkRetries[offset] = tries
+            TStreamDiagnostics.log("source: chunk at \(offset) failed (\(error.localizedDescription)), retry \(tries)")
+            queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.chunked, !self.stopped, offset >= self.deliverOffset,
+                      self.chunksInFlight[offset] == nil, self.chunksReady[offset] == nil else { return }
+                self.requestChunk(at: offset)
+            }
+            return
+        }
+        chunkRetries[offset] = nil
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        let body = data ?? Data()
+        switch status {
+        case 206:
+            if let range = http?.value(forHTTPHeaderField: "Content-Range"),
+               let slash = range.lastIndex(of: "/"),
+               let total = Int64(range[range.index(after: slash)...]), total > length {
+                setLength(total)
+            }
+            if !body.isEmpty { chunksReady[offset] = body }
+            if Int64(body.count) < Self.chunkSize {
+                // The end of the file as it is now. Anything asked for beyond
+                // it would leave a hole, so drop it and continue from here.
+                let end = offset + Int64(body.count)
+                dropChunks(after: offset)
+                nextChunkOffset = end
+                if end > length { setLength(end) }
+            }
+        case 416:
+            // Nothing at this offset yet.
+            dropChunks(after: offset - 1)
+            nextChunkOffset = offset
+        case 200 where (http?.expectedContentLength ?? 0) <= offset:
+            // tvheadend's way of saying 416 at the very end of the file.
+            dropChunks(after: offset - 1)
+            nextChunkOffset = offset
+        case 200 where deliverOffset == 0 && receivedBytes == 0:
+            // Nothing handed on yet, so nothing is lost by going back to one
+            // plain request for the whole file.
+            TStreamDiagnostics.log("source: the server ignores ranges, fetching in one piece")
+            for task in chunksInFlight.values { task.cancel() }
+            chunksInFlight.removeAll()
+            chunksReady.removeAll()
+            chunked = false
+            chunkingRefused = true
+            startRequest(rangeOffset: 0)
+            return
+        case 200:
+            fail(.transport("the server can't resume a recording mid-file"))
+            return
+        default:
+            fail(.transport("HTTP \(status)"))
+            return
+        }
+        deliverChunks()
+        fillChunks()
+    }
+
+    private func dropChunks(after offset: Int64) {
+        for (key, task) in chunksInFlight where key > offset {
+            task.cancel()
+            chunksInFlight[key] = nil
+        }
+        for key in chunksReady.keys where key > offset { chunksReady[key] = nil }
+    }
+
+    /// Hand on everything that is next in line.
+    private func deliverChunks() {
+        while let data = chunksReady.removeValue(forKey: deliverOffset) {
+            deliverOffset += Int64(data.count)
+            receivedBytes += data.count
+            chunkLogBytes += Int64(data.count)
+            onData?(data)
+            guard chunked, !stopped else { return }
+        }
+        if chunkLogBytes >= 8 * Self.chunkSize {
+            let seconds = max(0.001, Date().timeIntervalSince(chunkLogSince))
+            TStreamDiagnostics.log(String(format: "source: chunks at %.1f Mbit/s, %d in flight",
+                                          Double(chunkLogBytes) * 8 / seconds / 1_000_000,
+                                          chunksInFlight.count))
+            chunkLogBytes = 0
+            chunkLogSince = Date()
+        }
+    }
+
+    /// Everything that exists has been handed on: finish, or for a file still
+    /// being written, look again shortly.
+    private func checkChunkEnd() {
+        guard chunked, chunksInFlight.isEmpty, chunksReady.isEmpty,
+              deliverOffset >= length, !finishedChunked else { return }
+        guard followsGrowth else {
+            finishedChunked = true
+            onFinish?()
+            return
+        }
+        guard !growthPollPending else { return }
+        growthPollPending = true
+        var delay = Self.growthPollDelay
+        if !caughtUp {
+            caughtUp = true
+            delay = Self.growthCushion
+            TStreamDiagnostics.log("source: caught up with the recording, holding back for a cushion")
+        }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.chunked, !self.stopped, self.growthPollPending else { return }
+            self.growthPollPending = false
+            guard self.chunksInFlight.isEmpty, self.chunksReady.isEmpty else { return }
+            // Ask past the known end; the answer tells how far the file has got.
+            self.requestChunk(at: self.deliverOffset)
+            self.nextChunkOffset = self.deliverOffset + Self.chunkSize
         }
     }
 
@@ -395,6 +630,29 @@ extension HTTPByteStream: URLSessionDataDelegate {
             if continuing {
                 queue.async { [weak self] in
                     self?.fail(.transport("the server can't resume a recording mid-file"))
+                }
+                completionHandler(.cancel)
+                return
+            }
+        }
+        // A recording: switch to parallel chunks from where this request starts.
+        // This request is dropped before its body; the chunks fetch it instead.
+        if response.expectedContentLength > 0 {
+            let (continuing, refused) = queue.sync { (isContinuation, chunkingRefused) }
+            if !continuing, !refused {
+                let expected = response.expectedContentLength
+                let mime = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
+                queue.async { [weak self] in
+                    guard let self, !self.stopped, self.dataTask == dataTask else { return }
+                    self.dataTask = nil
+                    let start = self.rangeOffset
+                    self.setLength(start + expected)
+                    if let mime { self.contentType = mime }
+                    TStreamDiagnostics.log(
+                        "source: \(start + expected) bytes, content type \(mime ?? "none"); fetching in parallel chunks")
+                    self.chunked = true
+                    self.resetChunks(at: start)
+                    self.fillChunks()
                 }
                 completionHandler(.cancel)
                 return
