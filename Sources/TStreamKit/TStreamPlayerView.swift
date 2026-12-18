@@ -32,6 +32,13 @@ public final class TStreamPlayerHandle {
         player?.seek(toFraction: fraction)
     }
 
+    /// Seek to a position in seconds, the same scale `onProgress` reports.
+    /// Exact to about a second, but only once `onDuration` has reported; until
+    /// then use `seek(toFraction:)`.
+    public func seek(toSeconds seconds: TimeInterval) {
+        player?.seek(toSeconds: seconds)
+    }
+
     /// Skip inside the live buffer, relative to the current position; negative
     /// values rewind. Does nothing unless the view was given a
     /// `TStreamTimeshiftConfiguration`.
@@ -42,6 +49,12 @@ public final class TStreamPlayerHandle {
     /// Abandon the buffered position and rejoin the broadcast live.
     public func returnToLive() {
         player?.timeshiftReturnToLive()
+    }
+
+    /// Tell a view built with `.followsGrowingFile(true)` that the file is
+    /// complete, so playback ends at its last byte instead of waiting for more.
+    public func endGrowingFile() {
+        player?.endGrowingFile()
     }
 
     /// Switch to another sound track, by `TStreamAudioTrack.id`.
@@ -78,6 +91,7 @@ public struct TStreamPlayerView: View {
     private let url: URL
     private let headers: [String: String]
     private var credential: URLCredential?
+    private var followsGrowingFile = false
     private let autoPlay: Bool
     private var isPaused: Bool = false
     private var handle: TStreamPlayerHandle?
@@ -86,6 +100,8 @@ public struct TStreamPlayerView: View {
     private var onAudioOnly: (() -> Void)?
     private var onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?
     private var onProgress: ((TimeInterval) -> Void)?
+    private var onDuration: ((TimeInterval) -> Void)?
+    private var onBuffering: ((Bool) -> Void)?
     private var timeshiftConfiguration: TStreamTimeshiftConfiguration?
     private var onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?
     private var isVideoSuspended = false
@@ -124,6 +140,23 @@ public struct TStreamPlayerView: View {
 
     /// Reports elapsed playback seconds (relative to the first frame) on the main
     /// thread, ~4×/second while playing.
+    /// The recording's real length, read from the timestamps in the file. Only
+    /// MPEG-TS recordings report it; it arrives shortly after playback starts
+    /// and again as a recording that is still running grows.
+    /// A recording ran out of data and playback is waiting for more (true), or
+    /// has enough again and plays on (false). For a loading indicator.
+    public func onBuffering(_ handler: @escaping (Bool) -> Void) -> TStreamPlayerView {
+        var copy = self
+        copy.onBuffering = handler
+        return copy
+    }
+
+    public func onDuration(_ handler: @escaping (TimeInterval) -> Void) -> TStreamPlayerView {
+        var copy = self
+        copy.onDuration = handler
+        return copy
+    }
+
     public func onProgress(_ handler: @escaping (TimeInterval) -> Void) -> TStreamPlayerView {
         var copy = self
         copy.onProgress = handler
@@ -164,6 +197,16 @@ public struct TStreamPlayerView: View {
     /// `401` and closes the connection, which arrives as a transport failure
     /// rather than as an auth error. Give the credentials here and the challenge
     /// is answered properly, whichever scheme the server asks for.
+    /// The URL is a recording that is still being written. Reaching the end of
+    /// the bytes available so far waits and continues instead of finishing, so a
+    /// recording can be watched from the start while it runs. Call
+    /// `TStreamPlayerHandle.endGrowingFile()` once it is complete.
+    public func followsGrowingFile(_ value: Bool) -> TStreamPlayerView {
+        var copy = self
+        copy.followsGrowingFile = value
+        return copy
+    }
+
     public func credential(_ credential: URLCredential?) -> TStreamPlayerView {
         var copy = self
         copy.credential = credential
@@ -233,10 +276,13 @@ public struct TStreamPlayerView: View {
 
     public var body: some View {
         _TStreamPlayerContainer(url: url, headers: headers, credential: credential,
+                                followsGrowingFile: followsGrowingFile,
                                 autoPlay: autoPlay,
                                 isPaused: isPaused, handle: handle, onError: onError,
                                 onReady: onReady, onAudioOnly: onAudioOnly,
                                 onAudioTracks: onAudioTracks, onProgress: onProgress,
+                                onDuration: onDuration,
+                                onBuffering: onBuffering,
                                 timeshiftConfiguration: timeshiftConfiguration,
                                 onTimeshiftStatus: onTimeshiftStatus,
                                 isVideoSuspended: isVideoSuspended,
@@ -253,6 +299,7 @@ private struct _TStreamPlayerContainer: View {
     let url: URL
     let headers: [String: String]
     let credential: URLCredential?
+    let followsGrowingFile: Bool
     let autoPlay: Bool
     let isPaused: Bool
     let handle: TStreamPlayerHandle?
@@ -261,6 +308,8 @@ private struct _TStreamPlayerContainer: View {
     let onAudioOnly: (() -> Void)?
     let onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?
     let onProgress: ((TimeInterval) -> Void)?
+    let onDuration: ((TimeInterval) -> Void)?
+    let onBuffering: ((Bool) -> Void)?
     let timeshiftConfiguration: TStreamTimeshiftConfiguration?
     let onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?
     let isVideoSuspended: Bool
@@ -280,10 +329,13 @@ private struct _TStreamPlayerContainer: View {
         }
         .onAppear {
             model.configure(url: url, headers: headers, credential: credential,
+                            followsGrowingFile: followsGrowingFile,
                             autoPlay: autoPlay,
                             onError: onError, onReady: onReady, onAudioOnly: onAudioOnly,
                             onAudioTracks: onAudioTracks,
                             onProgress: onProgress,
+                            onDuration: onDuration,
+                            onBuffering: onBuffering,
                             timeshift: timeshiftConfiguration,
                             onTimeshiftStatus: onTimeshiftStatus)
             handle?.player = model.player
@@ -314,16 +366,20 @@ private final class PlayerModel: ObservableObject {
     @Published private(set) var player: TStreamSampleBufferPlayer?
 
     func configure(url: URL, headers: [String: String], credential: URLCredential?,
+                   followsGrowingFile: Bool,
                    autoPlay: Bool,
                    onError: ((TStreamError) -> Void)?, onReady: (() -> Void)?,
                    onAudioOnly: (() -> Void)?,
                    onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?,
                    onProgress: ((TimeInterval) -> Void)?,
+                   onDuration: ((TimeInterval) -> Void)?,
+                   onBuffering: ((Bool) -> Void)?,
                    timeshift: TStreamTimeshiftConfiguration?,
                    onTimeshiftStatus: ((TStreamTimeshiftStatus) -> Void)?) {
         guard player == nil else { return }
         let player = TStreamSampleBufferPlayer(url: url, headers: headers,
-                                               credential: credential, timeshift: timeshift)
+                                               credential: credential, timeshift: timeshift,
+                                               followsGrowingFile: followsGrowingFile)
         player.onError = onError
         player.onReadyToPlay = { [weak self] in
             #if os(iOS) || os(macOS)
@@ -342,6 +398,8 @@ private final class PlayerModel: ObservableObject {
         }
         player.onAudioTracks = onAudioTracks
         player.onProgress = onProgress
+        player.onDuration = onDuration
+        player.onBufferingChange = onBuffering
         player.onTimeshiftStatus = onTimeshiftStatus
         self.player = player
         if autoPlay { player.play() }

@@ -25,6 +25,11 @@ final class TStreamSampleBufferPlayer: NSObject {
     /// Reports elapsed playback seconds (relative to the first frame) ~4×/sec
     /// once the clock is running. Delivered on the main thread.
     var onProgress: ((TimeInterval) -> Void)?
+    /// The recording's real length in seconds, read from its own timestamps.
+    /// Sent on the main thread once it is known, and again as a recording that
+    /// is still being written grows. Positions from `onProgress` and for
+    /// `seek(toSeconds:)` count from the same start.
+    var onDuration: ((TimeInterval) -> Void)?
     /// State of the live buffer, reported twice a second on the main thread
     /// while timeshift is enabled. Runs off its own timer rather than the
     /// playback clock, so the delay keeps growing visibly while paused.
@@ -85,6 +90,24 @@ final class TStreamSampleBufferPlayer: NSObject {
     private var audioDrivesClock = false
 
     private var clockStarted = false
+    /// Set once the source has measured the file. On `renderQueue`.
+    private var hasTimeline = false
+    /// Stop the clock when the data runs out instead of playing on into
+    /// nothing. Only for a file that is still being written: reading at the
+    /// writer's pace can drain the buffer, and a clock that keeps going leaves
+    /// every frame that arrives afterwards late, so the picture lurches.
+    private var rebuffersOnUnderrun = false
+    /// Set while the clock is held because the buffer ran dry. On `renderQueue`.
+    private var stalled = false
+    /// The source has delivered its last byte, so running dry is the end of the
+    /// recording rather than a reason to wait. On `renderQueue`.
+    private var sourceFinished = false
+    /// Waiting for data (true) and playing again (false), on the main thread.
+    /// Only a recording reports this; a live stream never stalls the clock.
+    var onBufferingChange: ((Bool) -> Void)?
+    private var underrunTimer: DispatchSourceTimer?
+    /// Received footage needed ahead of the clock before a stall ends.
+    private let rebufferSeconds = 3.0
     /// User-initiated pause (distinct from the backpressure source pause). While
     /// set, the synchronizer rate is held at 0 so video *and* audio freeze.
     private var userPaused = false
@@ -194,15 +217,23 @@ final class TStreamSampleBufferPlayer: NSObject {
     convenience init(url: URL,
                      headers: [String: String] = [:],
                      credential: URLCredential? = nil,
-                     timeshift: TStreamTimeshiftConfiguration? = nil) {
+                     timeshift: TStreamTimeshiftConfiguration? = nil,
+                     followsGrowingFile: Bool = false) {
         // A downloaded recording is played straight off disk; `URLSession`
         // can't fetch `file:` URLs, and a local file needs no timeshift buffer
         // because it is already seekable end to end.
         guard !url.isFileURL else {
             self.init(source: FileMediaSource(url: url), timeshift: nil)
+            enableRebuffering()
             return
         }
-        let http = HTTPMediaSource(url: url, headers: headers, credential: credential)
+        let http = HTTPMediaSource(url: url, headers: headers, credential: credential,
+                                   followsGrowth: followsGrowingFile)
+        if followsGrowingFile {
+            self.init(source: http, timeshift: nil)
+            enableRebuffering()
+            return
+        }
         if let timeshift {
             let wrapper = TimeshiftMediaSource(
                 wrapping: http,
@@ -213,6 +244,9 @@ final class TStreamSampleBufferPlayer: NSObject {
             self.init(source: wrapper, timeshift: wrapper)
         } else {
             self.init(source: http, timeshift: nil)
+            // Only takes effect for a recording: `checkUnderrun` skips anything
+            // without a length, which is what a live stream is.
+            enableRebuffering()
         }
     }
 
@@ -240,6 +274,7 @@ final class TStreamSampleBufferPlayer: NSObject {
 
     deinit {
         statusTimer?.cancel()
+        underrunTimer?.cancel()
         if let progressObserver { synchronizer.removeTimeObserver(progressObserver) }
         displayLayer.stopRequestingMediaData()
         audioRenderer.stopRequestingMediaData()
@@ -278,6 +313,8 @@ final class TStreamSampleBufferPlayer: NSObject {
             self.setPausedMirror(false)
             self.timeshift?.endHold()
             guard self.clockStarted else { return }
+            // Still waiting for data: the underrun check restarts the clock.
+            guard !self.stalled else { return }
             self.synchronizer.rate = 1
             self.armVideo()
             self.audioRenderQueue.async { self.armAudio() }
@@ -388,6 +425,24 @@ final class TStreamSampleBufferPlayer: NSObject {
         }
     }
 
+    /// The recording being played has finished: stop waiting for more.
+    func endGrowingFile() {
+        (source as? HTTPMediaSource)?.endGrowth()
+    }
+
+    /// Seek to `seconds` from the start of the recording, found from the
+    /// file's timestamps rather than by guessing at a byte fraction. Does
+    /// nothing until `onDuration` has reported.
+    func seek(toSeconds seconds: Double) {
+        renderQueue.async { [weak self] in
+            guard let self, !self.stopped, self.hasTimeline else { return }
+            self.flushForSeek()
+            self.source.seek(toSeconds: max(0, seconds)) { [weak self] in
+                self?.renderQueue.async { self?.endSeekDiscard() }
+            }
+        }
+    }
+
     // MARK: - Timeshift (live rewind)
 
     /// Whether the live buffer is usable right now.
@@ -419,6 +474,53 @@ final class TStreamSampleBufferPlayer: NSObject {
             timeshift.returnToLive { [weak self] in
                 self?.renderQueue.async { self?.endSeekDiscard() }
             }
+        }
+    }
+
+    private func enableRebuffering() {
+        rebuffersOnUnderrun = true
+        startUnderrunTimer()
+    }
+
+    private func setStalled(_ value: Bool) {
+        guard stalled != value else { return }
+        stalled = value
+        DispatchQueue.main.async { [weak self] in self?.onBufferingChange?(value) }
+    }
+
+    private func startUnderrunTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: renderQueue)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in self?.checkUnderrun() }
+        underrunTimer = timer
+        timer.resume()
+    }
+
+    /// On `renderQueue`. Holds the clock once nothing received is left ahead of
+    /// it, and lets it go again when there is `rebufferSeconds` of footage.
+    private func checkUnderrun() {
+        guard rebuffersOnUnderrun, !stopped, clockStarted, !discardingUntilSeek,
+              !audioOnly, firstReceivedPTS != nil, source.isSeekable else { return }
+        // With the picture off in the background no video is taken in, so its
+        // timestamps stop moving while the sound plays on fine.
+        guard !videoSuspended else {
+            if stalled { setStalled(false); if !userPaused { synchronizer.rate = 1 } }
+            return
+        }
+        let clock = CMTimeGetSeconds(synchronizer.currentTime())
+        let ahead = Double(latestReceivedPTS) / 90_000 - clock
+        if !stalled {
+            guard !userPaused, !sourceFinished, ahead < 0.2 else { return }
+            setStalled(true)
+            synchronizer.rate = 0
+            TStreamDiagnostics.log("sbplayer: ran out of data, holding the clock")
+        } else if ahead >= rebufferSeconds || sourceFinished {
+            setStalled(false)
+            TStreamDiagnostics.log("sbplayer: \(String(format: "%.1f", ahead))s buffered, playing on")
+            guard !userPaused else { return }
+            synchronizer.rate = 1
+            armVideo()
+            audioRenderQueue.async { self.armAudio() }
         }
     }
 
@@ -479,12 +581,17 @@ final class TStreamSampleBufferPlayer: NSObject {
         latestReceivedPTS = 0
         sawVideo = false
         sourcePaused = false
+        // A seek shows its own spinner until the new position plays.
+        if stalled { setStalled(false) }
+        sourceFinished = false
         discardingUntilSeek = true
     }
 
     func stop() {
         statusTimer?.cancel()
         statusTimer = nil
+        underrunTimer?.cancel()
+        underrunTimer = nil
         renderQueue.async {
             guard !self.stopped else { return }
             self.stopped = true
@@ -591,6 +698,8 @@ final class TStreamSampleBufferPlayer: NSObject {
                 || bufferedAheadSeconds() >= highWaterSeconds else { return }
         sourcePaused = true
         source.pause()
+        TStreamDiagnostics.log(String(format: "sbplayer: holding the download, %.1fs decoded, %d bytes waiting",
+                                      bufferedAheadSeconds(), pendingVideoBytes))
         scheduleResumeCheck()
     }
 
@@ -767,6 +876,21 @@ extension TStreamSampleBufferPlayer: MediaSourceDelegate {
     func mediaSource(_ s: MediaSource, didUpdateAudioTracks tracks: [TStreamAudioTrack],
                      selected: Int?) {
         DispatchQueue.main.async { [weak self] in self?.onAudioTracks?(tracks, selected) }
+    }
+
+    func mediaSourceDidFinish(_ s: MediaSource) {
+        renderQueue.async { [weak self] in self?.sourceFinished = true }
+    }
+
+    func mediaSource(_ s: MediaSource, didMeasureTimeline start: UInt64, duration: Double) {
+        renderQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            // Positions count from the file's first timestamp, the same start
+            // the source seeks from.
+            self.streamStartPTS = CMTime(value: Int64(start), timescale: self.videoTimescale)
+            self.hasTimeline = true
+            DispatchQueue.main.async { [weak self] in self?.onDuration?(duration) }
+        }
     }
 
     // MARK: ingest (video on renderQueue, audio on audioRenderQueue)

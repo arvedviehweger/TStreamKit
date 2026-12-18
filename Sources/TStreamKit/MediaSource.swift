@@ -34,10 +34,17 @@ protocol MediaSource: AnyObject {
 
     /// Switch to another sound track, identified by `TStreamAudioTrack.id`.
     func selectAudioTrack(id: Int)
+
+    /// Seek to a moment, in seconds from the first timestamp of the file. Only
+    /// does anything once the source has reported a timeline through
+    /// `mediaSource(_:didMeasureTimeline:duration:)`. `completion` fires on the
+    /// source's queue like `seek(toFraction:)`'s.
+    func seek(toSeconds seconds: Double, completion: @escaping () -> Void)
 }
 
 extension MediaSource {
     func selectAudioTrack(id: Int) {}
+    func seek(toSeconds seconds: Double, completion: @escaping () -> Void) { completion() }
 }
 
 /// Output of a `MediaSource`. Timestamps are 90 kHz for every source — a
@@ -64,4 +71,15 @@ protocol MediaSourceDelegate: AnyObject {
     /// The sound tracks on offer, and which one is playing.
     func mediaSource(_ source: MediaSource, didUpdateAudioTracks tracks: [TStreamAudioTrack],
                      selected: Int?)
+    /// The recording's real extent, read from its own timestamps: the first
+    /// one (90 kHz) and the seconds from there to the last. Sent again as a
+    /// growing file gets longer.
+    func mediaSource(_ source: MediaSource, didMeasureTimeline start: UInt64, duration: Double)
+    /// Every byte of the recording has been read; nothing more will come.
+    func mediaSourceDidFinish(_ source: MediaSource)
+}
+
+extension MediaSourceDelegate {
+    func mediaSource(_ source: MediaSource, didMeasureTimeline start: UInt64, duration: Double) {}
+    func mediaSourceDidFinish(_ source: MediaSource) {}
 }

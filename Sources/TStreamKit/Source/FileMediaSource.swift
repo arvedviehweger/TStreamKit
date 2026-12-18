@@ -23,6 +23,17 @@ final class FileMediaSource: MediaSource {
     private var reading = false
     private var stopped = false
     private var failed = false
+    private lazy var timeline = TSTimeline { [weak self] offset, length, completion in
+        guard let self, let handle = self.handle else { completion(nil); return }
+        // The playback read position is restored afterwards: this shares the
+        // handle, and everything here runs on `queue` between chunks.
+        let resumeAt = (try? handle.offset()) ?? 0
+        try? handle.seek(toOffset: UInt64(offset))
+        let data = try? handle.read(upToCount: length)
+        try? handle.seek(toOffset: resumeAt)
+        completion(data)
+    }
+    private var timelineRequested = false
 
     /// 256 KB per read: big enough that the syscall overhead disappears, small
     /// enough that a pause takes effect promptly.
@@ -104,6 +115,20 @@ final class FileMediaSource: MediaSource {
         queue.async { self.pipeline.selectAudioTrack(id: id) }
     }
 
+    func seek(toSeconds seconds: Double, completion: @escaping () -> Void) {
+        queue.async {
+            guard !self.stopped, self.handle != nil, self.timeline.isKnown else { completion(); return }
+            self.timeline.offset(forSeconds: seconds, length: self.totalBytes) { [weak self] offset in
+                defer { completion() }
+                guard let self, !self.stopped, let handle = self.handle else { return }
+                try? handle.seek(toOffset: UInt64(offset))
+                self.pipeline.reset()
+                self.paused = false
+                self.scheduleRead()
+            }
+        }
+    }
+
     // MARK: - Reading
 
     /// On `queue`. Hops back through the queue between chunks so pause, seek
@@ -127,9 +152,17 @@ final class FileMediaSource: MediaSource {
         }
         guard let data, !data.isEmpty else {
             pipeline.finish()
+            delegate?.mediaSourceDidFinish(self)
             return
         }
         pipeline.consume(data)
+        if !timelineRequested, pipeline.format == .mpegTS {
+            timelineRequested = true
+            timeline.measure(length: totalBytes) { [weak self] result in
+                guard let self, !self.stopped, let (start, duration) = result else { return }
+                self.delegate?.mediaSource(self, didMeasureTimeline: start, duration: duration)
+            }
+        }
         scheduleRead()
     }
 

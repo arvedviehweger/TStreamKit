@@ -53,6 +53,12 @@ final class HTTPByteStream: NSObject {
     private var receivedBytes = 0
     /// Byte offset of the current request (0 for the initial, non-ranged fetch).
     private var rangeOffset: Int64 = 0
+    /// When the current request started, and how long it has spent suspended
+    /// by backpressure. Only for the log: they separate a slow server from a
+    /// player that held the download back.
+    private var requestStartedAt = Date()
+    private var suspendedSince: Date?
+    private var suspendedTotal: TimeInterval = 0
 
     /// A recording whose connection broke off is picked up again where it
     /// stopped, with a `Range` request, instead of ending playback. The usual
@@ -68,6 +74,46 @@ final class HTTPByteStream: NSObject {
     /// Reconnects in a row that brought no data. Reset by the first byte.
     private var reconnectsWithoutData = 0
     private static let maxReconnectsWithoutData = 3
+
+    /// A file that is still being written (a recording in progress). Reaching
+    /// the end of what exists is not the end of the stream: the stream waits a
+    /// moment and asks for the bytes after the last one it has. Cleared once
+    /// the writer is done, after which the next clean end finishes playback.
+    private var followsGrowth = false
+    /// How long to wait at the end of a growing file before asking again.
+    private static let growthPollDelay = 0.5
+    /// Whether playback has already run into the end of the growing file once.
+    /// Reading at the writer's pace leaves no slack: every bit of network or
+    /// writer jitter then shows as a stutter. The first time the stream catches
+    /// up it holds back for a while, so the file gets a cushion of footage ahead
+    /// of the read position, which then stays for as long as playback follows.
+    private var caughtUp = false
+    private static let growthCushion = 5.0
+
+    /// Sets whether the resource is still growing. Turning it off lets the
+    /// stream run to the end of the file and finish.
+    func setFollowsGrowth(_ value: Bool) {
+        queue.async { self.followsGrowth = value }
+    }
+
+    /// On `queue`. Waits, then continues the stream after the last byte seen.
+    private func scheduleGrowthPoll(at offset: Int64) {
+        dataTask = nil
+        var delay = Self.growthPollDelay
+        if !caughtUp {
+            caughtUp = true
+            delay = Self.growthCushion
+            TStreamDiagnostics.log("source: caught up with the recording, holding back for a cushion")
+        }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.stopped, self.failure == nil, self.dataTask == nil else { return }
+            if self.paused {
+                self.reconnectOffset = offset
+            } else {
+                self.reconnect(at: offset)
+            }
+        }
+    }
 
     /// Total length of the resource, learned from the first response. 0 until
     /// known, and a live stream never reports one. Written on `queue` but read
@@ -93,7 +139,9 @@ final class HTTPByteStream: NSObject {
          headers: [String: String] = [:],
          credential: URLCredential? = nil,
          queue: DispatchQueue,
-         configuration: URLSessionConfiguration = .default) {
+         configuration: URLSessionConfiguration = .default,
+         followsGrowth: Bool = false) {
+        self.followsGrowth = followsGrowth
         self.httpURL = url
         self.httpHeaders = headers
         self.credential = credential
@@ -128,6 +176,7 @@ final class HTTPByteStream: NSObject {
             self.paused = false
             self.reconnectOffset = nil
             self.isContinuation = false
+            self.caughtUp = false
             self.onReset?()
             self.startRequest(rangeOffset: max(0, offset))
             TStreamDiagnostics.log("source: seek to byte \(offset)")
@@ -140,6 +189,9 @@ final class HTTPByteStream: NSObject {
         guard self.failure == nil, !self.stopped else { return }
         self.rangeOffset = rangeOffset
         self.receivedBytes = 0
+        self.requestStartedAt = Date()
+        self.suspendedSince = nil
+        self.suspendedTotal = 0
         self.isContinuation = false
         var request = URLRequest(url: httpURL)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -157,6 +209,43 @@ final class HTTPByteStream: NSObject {
         task.resume()
     }
 
+    /// Reads `length` bytes at `offset` on the side, without touching the
+    /// stream: for measuring a recording and finding where to seek. Goes through
+    /// the same session so a Digest challenge is answered. Only a 206 counts —
+    /// tvheadend answers some ranges with the whole file and 200. The
+    /// completion runs on `queue`.
+    func fetchRange(offset: Int64, length: Int, completion: @escaping (Data?) -> Void) {
+        var request = URLRequest(url: httpURL)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        for (field, value) in httpHeaders {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        request.setValue("bytes=\(offset)-\(offset + Int64(length) - 1)", forHTTPHeaderField: "Range")
+        let began = Date()
+        let task = session.dataTask(with: request) { [queue] data, response, _ in
+            TStreamDiagnostics.log(String(format: "source: range probe of %d bytes at %lld took %.2fs",
+                                          data?.count ?? 0, offset, Date().timeIntervalSince(began)))
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let ok = status == 206 && (data?.count ?? 0) <= length
+            // "bytes 0-99/12345": the size of the file now, which for a
+            // recording still being written is more than it was at the start.
+            if ok, let range = http?.value(forHTTPHeaderField: "Content-Range"),
+               let slash = range.lastIndex(of: "/"),
+               let total = Int64(range[range.index(after: slash)...]) {
+                queue.async { [weak self] in
+                    guard let self, total > self.length else { return }
+                    self.setLength(total)
+                }
+            }
+            if !ok {
+                TStreamDiagnostics.log("source: range probe at \(offset) got HTTP \(status), \(data?.count ?? 0) bytes")
+            }
+            queue.async { completion(ok ? data : nil) }
+        }
+        task.resume()
+    }
+
     /// Backpressure: stop reading from the socket. The TCP receive window fills
     /// and the server stops sending. Without this a recording (served as fast as
     /// the connection allows, unlike a rate-limited live stream) floods the
@@ -165,6 +254,7 @@ final class HTTPByteStream: NSObject {
         queue.async {
             guard !self.stopped, !self.paused, let task = self.dataTask else { return }
             self.paused = true
+            self.suspendedSince = Date()
             task.suspend()
         }
     }
@@ -174,6 +264,10 @@ final class HTTPByteStream: NSObject {
         queue.async {
             guard !self.stopped, self.paused else { return }
             self.paused = false
+            if let since = self.suspendedSince {
+                self.suspendedTotal += Date().timeIntervalSince(since)
+                self.suspendedSince = nil
+            }
             if let offset = self.reconnectOffset {
                 self.reconnectOffset = nil
                 self.reconnect(at: offset)
@@ -258,6 +352,17 @@ extension HTTPByteStream: URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        // A growing file that has been read to its end answers a request for
+        // the next byte with 416. That means "nothing new yet", not failure.
+        if let http = response as? HTTPURLResponse, http.statusCode == 416 {
+            let offset = rangeOffset
+            let grows = queue.sync { followsGrowth }
+            if grows {
+                queue.async { [weak self] in self?.scheduleGrowthPoll(at: offset) }
+                completionHandler(.cancel)
+                return
+            }
+        }
         // 200 (full) and 206 (partial, from a Range request) are both fine.
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             queue.async { [weak self] in self?.fail(.transport("HTTP \(http.statusCode)")) }
@@ -267,7 +372,26 @@ extension HTTPByteStream: URLSessionDataDelegate {
         // A continuation answered from the start of the file would splice the
         // beginning of the recording into the middle of it.
         if let http = response as? HTTPURLResponse, http.statusCode != 206 {
-            let continuing = queue.sync { isContinuation }
+            let (continuing, offset, grows) = queue.sync { (isContinuation, rangeOffset, followsGrowth) }
+            // tvheadend answers a range that starts at the very end of the file
+            // with the whole file and 200 rather than 416. A full length no
+            // larger than where we are means there is simply nothing new yet.
+            let whole = response.expectedContentLength
+            if continuing, whole <= offset {
+                TStreamDiagnostics.log(
+                    "source: HTTP \(http.statusCode) at byte \(offset) of \(whole): end of file")
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    if grows {
+                        self.scheduleGrowthPoll(at: offset)
+                    } else {
+                        self.dataTask = nil
+                        self.onFinish?()
+                    }
+                }
+                completionHandler(.cancel)
+                return
+            }
             if continuing {
                 queue.async { [weak self] in
                     self?.fail(.transport("the server can't resume a recording mid-file"))
@@ -346,6 +470,16 @@ extension HTTPByteStream: URLSessionDataDelegate {
                     return
                 }
                 self.fail(.transport(error.localizedDescription))
+                return
+            }
+            let elapsed = Date().timeIntervalSince(self.requestStartedAt)
+            let active = max(0.001, elapsed - self.suspendedTotal)
+            TStreamDiagnostics.log(String(
+                format: "source: request %d done, %d bytes in %.1fs (%.1fs held back), %.1f Mbit/s while running",
+                self.attempt, self.receivedBytes, elapsed, self.suspendedTotal,
+                Double(self.receivedBytes) * 8 / active / 1_000_000))
+            if self.followsGrowth {
+                self.scheduleGrowthPoll(at: self.rangeOffset + Int64(self.receivedBytes))
                 return
             }
             self.onFinish?()

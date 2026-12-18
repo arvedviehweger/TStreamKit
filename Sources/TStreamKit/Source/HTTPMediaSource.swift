@@ -13,20 +13,84 @@ final class HTTPMediaSource: MediaSource {
     private let pipeline = ContainerPipeline()
     private var failed = false
     private var stopped = false
+    private lazy var timeline = TSTimeline { [weak self] offset, length, completion in
+        guard let self else { return }
+        self.stream.fetchRange(offset: offset, length: length, completion: completion)
+    }
+    private var timelineRequested = false
+    /// Mirrors the stream's `followsGrowth`: while set, the timeline is
+    /// measured again every few seconds. On `queue`.
+    private var growing = false
+    private static let remeasureInterval = 10.0
 
     init(url: URL, headers: [String: String] = [:], credential: URLCredential? = nil,
-         configuration: URLSessionConfiguration = .default) {
+         configuration: URLSessionConfiguration = .default,
+         followsGrowth: Bool = false) {
         self.stream = HTTPByteStream(url: url, headers: headers, credential: credential,
-                                     queue: queue, configuration: configuration)
+                                     queue: queue, configuration: configuration,
+                                     followsGrowth: followsGrowth)
         pipeline.output = self
         pipeline.onFail = { [weak self] error in self?.fail(error) }
         stream.onData = { [weak self] data in self?.ingest(data) }
-        stream.onFinish = { [weak self] in self?.pipeline.finish() }
+        stream.onFinish = { [weak self] in
+            guard let self else { return }
+            self.pipeline.finish()
+            self.delegate?.mediaSourceDidFinish(self)
+        }
         stream.onReset = { [weak self] in self?.pipeline.reset() }
         stream.onError = { [weak self] error in self?.fail(error) }
+        growing = followsGrowth
     }
 
     func start() { stream.start() }
+
+    /// The file being read has stopped growing: play to its end and finish.
+    func endGrowth() {
+        stream.setFollowsGrowth(false)
+        queue.async {
+            self.growing = false
+            // One last measurement for the final length.
+            self.measureTimeline()
+        }
+    }
+
+    /// On `queue`.
+    private func measureTimeline() {
+        guard !stopped, !failed else { return }
+        // Learn how big the file is by now from a one-byte read: for one still
+        // being written, the size from the first response is out of date.
+        stream.fetchRange(offset: max(0, stream.length - 1), length: 1) { [weak self] _ in
+            self?.measureTimelineNow()
+        }
+    }
+
+    /// On `queue`.
+    private func measureTimelineNow() {
+        guard !stopped, !failed else { return }
+        timeline.measure(length: stream.length) { [weak self] result in
+            guard let self, !self.stopped, let (start, duration) = result else { return }
+            self.delegate?.mediaSource(self, didMeasureTimeline: start, duration: duration)
+        }
+    }
+
+    /// On `queue`.
+    private func scheduleRemeasure() {
+        queue.asyncAfter(deadline: .now() + Self.remeasureInterval) { [weak self] in
+            guard let self, self.growing, !self.stopped, !self.failed else { return }
+            self.measureTimeline()
+            self.scheduleRemeasure()
+        }
+    }
+
+    func seek(toSeconds seconds: Double, completion: @escaping () -> Void) {
+        queue.async {
+            guard !self.stopped, self.timeline.isKnown else { completion(); return }
+            self.timeline.offset(forSeconds: seconds, length: self.stream.length) { [weak self] offset in
+                guard let self, !self.stopped else { completion(); return }
+                self.stream.seek(toByteOffset: offset, completion: completion)
+            }
+        }
+    }
     func pause() { stream.pause() }
     func resume() { stream.resume() }
 
@@ -65,6 +129,13 @@ final class HTTPMediaSource: MediaSource {
     private func ingest(_ data: Data) {
         guard !stopped, !failed else { return }
         pipeline.consume(data)
+        // A recording in MPEG-TS can be measured from its own timestamps; a
+        // live stream has no length to measure.
+        if !timelineRequested, pipeline.format == .mpegTS, stream.length > 0 {
+            timelineRequested = true
+            measureTimeline()
+            if growing { scheduleRemeasure() }
+        }
     }
 
     /// On `queue`. Reports once and then goes quiet.
