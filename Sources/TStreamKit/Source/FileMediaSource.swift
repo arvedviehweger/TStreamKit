@@ -116,7 +116,7 @@ final class FileMediaSource: MediaSource {
     }
 
     func seek(toSeconds seconds: Double, completion: @escaping () -> Void) {
-        queue.async {
+        queue.async { [self] in
             guard !self.stopped, self.handle != nil, self.timeline.isKnown else { completion(); return }
             self.timeline.offset(forSeconds: seconds, length: self.totalBytes) { [weak self] offset in
                 defer { completion() }

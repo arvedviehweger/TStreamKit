@@ -85,7 +85,7 @@ final class HTTPMediaSource: MediaSource {
     }
 
     func seek(toSeconds seconds: Double, completion: @escaping () -> Void) {
-        queue.async {
+        queue.async { [self] in
             guard !self.stopped, self.timeline.isKnown else { completion(); return }
             self.timeline.offset(forSeconds: seconds, length: self.stream.length) { [weak self] offset in
                 guard let self, !self.stopped else { completion(); return }

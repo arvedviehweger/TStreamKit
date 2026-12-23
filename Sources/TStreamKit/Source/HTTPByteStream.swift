@@ -276,7 +276,7 @@ final class HTTPByteStream: NSObject {
         }
         request.setValue("bytes=\(offset)-\(offset + Int64(length) - 1)", forHTTPHeaderField: "Range")
         let began = Date()
-        let task = session.dataTask(with: request) { [queue] data, response, _ in
+        let task = session.dataTask(with: request) { [weak self, queue] data, response, _ in
             TStreamDiagnostics.log(String(format: "source: range probe of %d bytes at %lld took %.2fs",
                                           data?.count ?? 0, offset, Date().timeIntervalSince(began)))
             let http = response as? HTTPURLResponse
