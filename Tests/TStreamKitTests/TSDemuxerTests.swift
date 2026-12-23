@@ -394,6 +394,11 @@ extension TSDemuxerTests {
 
         XCTAssertEqual(spy.selectedAudioTrack, 0x0102)
         XCTAssertEqual(spy.audioTracks.count, 2, "the menu itself does not change")
+
+        // A seek resets the demuxer; the choice has to outlive that.
+        demuxer.reset()
+        for packet in TSPacketParser().push(Data(stream)) { demuxer.consume(packet) }
+        XCTAssertEqual(spy.selectedAudioTrack, 0x0102)
     }
 
     /// An id from a different stream must not silently change anything.

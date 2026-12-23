@@ -392,6 +392,20 @@ extension TimeshiftMediaSource: MediaSourceDelegate {
         }
     }
 
+    func mediaSource(_ source: MediaSource, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack]) {
+        queue.async {
+            self.delegate?.mediaSource(self, didUpdateSubtitleTracks: tracks)
+        }
+    }
+
+    /// Passed on in replay mode too. The player keeps subtitles by timestamp
+    /// for as long as the ring reaches back, so they need no place in it.
+    func mediaSource(_ source: MediaSource, didProduceSubtitle cue: SubtitleCue) {
+        queue.async {
+            self.delegate?.mediaSource(self, didProduceSubtitle: cue)
+        }
+    }
+
     private func record(isVideo: Bool, data: Data, pts: UInt64, dts: UInt64, isKeyframe: Bool) {
         guard let buffer else { return }
         let ok = buffer.append(isVideo: isVideo, data: data, pts: pts,

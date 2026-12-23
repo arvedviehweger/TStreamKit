@@ -412,6 +412,8 @@ being written, so a live stream has to be fragmented.
 | | E-AC-3 (Dolby Digital Plus) | ATSC 0x87 · DVB 0x06 + desc 0x7A |
 | | MPEG-1/2 Layer II (MP2) → transcoded to AAC | PMT 0x03 / 0x04 |
 | | Vorbis, Opus → decoded to PCM | Matroska/WebM |
+| **Subtitles** | DVB subtitles | DVB 0x06 + desc 0x59 |
+| | Teletext subtitle pages (Latin alphabets) | DVB 0x06 + desc 0x56 |
 
 - Both **ATSC** (US) and **DVB** (Europe) PMT signaling are recognized, including
   the DVB AC-3/E-AC-3 descriptors that don't use the ATSC stream types.

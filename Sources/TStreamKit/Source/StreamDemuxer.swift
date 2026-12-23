@@ -65,10 +65,15 @@ protocol StreamDemuxerOutput: AnyObject {
     /// The sound tracks on offer, and which one is playing. A container that
     /// never reports any simply has nothing to choose between.
     func demuxerDidUpdateAudioTracks(_ tracks: [TStreamAudioTrack], selected: Int?)
+    /// The subtitle tracks on offer. Only MPEG-TS reports any.
+    func demuxerDidUpdateSubtitleTracks(_ tracks: [TStreamSubtitleTrack])
+    func demuxerDidProduceSubtitle(_ cue: SubtitleCue)
 }
 
 extension StreamDemuxerOutput {
     func demuxerDidUpdateAudioTracks(_ tracks: [TStreamAudioTrack], selected: Int?) {}
+    func demuxerDidUpdateSubtitleTracks(_ tracks: [TStreamSubtitleTrack]) {}
+    func demuxerDidProduceSubtitle(_ cue: SubtitleCue) {}
 }
 
 /// MPEG-TS via the hand-written parser and demuxer. This is the tuned path for
@@ -130,5 +135,11 @@ extension TSStreamDemuxer: TSDemuxerDelegate {
     }
     func demuxer(_ d: TSDemuxer, didUpdateAudioTracks tracks: [TStreamAudioTrack], selected: Int?) {
         output?.demuxerDidUpdateAudioTracks(tracks, selected: selected)
+    }
+    func demuxer(_ d: TSDemuxer, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack]) {
+        output?.demuxerDidUpdateSubtitleTracks(tracks)
+    }
+    func demuxer(_ d: TSDemuxer, didProduceSubtitle cue: SubtitleCue) {
+        output?.demuxerDidProduceSubtitle(cue)
     }
 }

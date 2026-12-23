@@ -69,6 +69,12 @@ protocol TSDemuxerDelegate: AnyObject {
     /// Every sound track the programme offers, and which one is being demuxed.
     func demuxer(_ demuxer: TSDemuxer, didUpdateAudioTracks tracks: [TStreamAudioTrack],
                  selected: Int?)
+    /// Every subtitle track known so far. Grows when a teletext page turns out
+    /// to carry subtitles the broadcaster never announced.
+    func demuxer(_ demuxer: TSDemuxer, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack])
+    /// A subtitle, for any of the tracks: they are cheap to decode, and having
+    /// all of them makes switching and rewinding instant.
+    func demuxer(_ demuxer: TSDemuxer, didProduceSubtitle cue: SubtitleCue)
     /// Raw-mode only: the unprocessed (Annex-B) video PES payload, for decoders
     /// (libavcodec) that do their own NAL/field/frame assembly. `isKeyframe`
     /// marks a random-access point — nothing on the decode path needs it, but
@@ -84,6 +90,8 @@ extension TSDemuxerDelegate {
     func demuxer(_ demuxer: TSDemuxer, didIdentifyStreamsHasVideo hasVideo: Bool, hasAudio: Bool) {}
     func demuxer(_ demuxer: TSDemuxer, didUpdateAudioTracks tracks: [TStreamAudioTrack],
                  selected: Int?) {}
+    func demuxer(_ demuxer: TSDemuxer, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack]) {}
+    func demuxer(_ demuxer: TSDemuxer, didProduceSubtitle cue: SubtitleCue) {}
     func demuxer(_ demuxer: TSDemuxer, didProduceRawVideo data: Data, codec: VideoCodec,
                  pts: UInt64, dts: UInt64, isKeyframe: Bool) {}
     func demuxer(_ demuxer: TSDemuxer, didParseVideoFormat format: VideoFormat) {}
@@ -105,6 +113,9 @@ final class TSDemuxer {
     private var pmtPID: UInt16?
     private var videoPID: UInt16?
     private var audioPID: UInt16?
+    /// The viewer's pick. Kept across a reset, or a seek would bring back the
+    /// automatic one.
+    private var chosenAudioPID: UInt16?
     private var videoCodec: VideoCodec?
     private var audioCodec: AudioCodec?
     /// AAC audio is LATM/LOAS-framed (PMT 0x11) rather than ADTS (0x0F).
@@ -151,6 +162,27 @@ final class TSDemuxer {
     }
     private var audioStreams: [AudioStream] = []
 
+    // MARK: Subtitles
+
+    /// One subtitle PID. DVB subtitles need a decoder per page, teletext has
+    /// one for the lot.
+    private final class SubtitleStream {
+        var pes = PESAccumulator()
+        var dvb: [DVBSubtitleDecoder] = []
+        var teletext: TeletextSubtitleDecoder?
+    }
+    private var subtitleStreams: [UInt16: SubtitleStream] = [:]
+    private var subtitleTracks: [TStreamSubtitleTrack] = []
+    /// Teletext pages found to carry subtitles without being announced. Kept
+    /// across a reset, which is a seek within the same stream.
+    private var discoveredTracks: [TStreamSubtitleTrack] = []
+    /// Timestamp of the newest picture, for subtitles that bring none or an
+    /// unusable one.
+    private var latestVideoPTS: UInt64 = 0
+
+    /// The programme map as received so far; it can span several packets.
+    private var pmtSection: [UInt8] = []
+
     func reset() {
         pmtPID = nil; videoPID = nil; audioPID = nil
         videoCodec = nil; audioCodec = nil; audioLATM = false
@@ -164,6 +196,10 @@ final class TSDemuxer {
         videoPES = PESAccumulator()
         audioPES = PESAccumulator()
         audioStreams.removeAll()
+        subtitleStreams.removeAll()
+        subtitleTracks.removeAll()
+        latestVideoPTS = 0
+        pmtSection.removeAll()
         // The route the audio takes belongs to the stream and survives a seek;
         // the timeline it is laid on does not, and the next block re-anchors it.
         pcmTimeline.reset()
@@ -180,6 +216,8 @@ final class TSDemuxer {
             accumulatePES(packet, into: &videoPES, isVideo: true, continuityOK: validateContinuity(packet))
         } else if pid == audioPID {
             accumulatePES(packet, into: &audioPES, isVideo: false, continuityOK: validateContinuity(packet))
+        } else if let stream = subtitleStreams[pid] {
+            accumulateSubtitle(packet, stream: stream, continuityOK: validateContinuity(packet))
         }
     }
 
@@ -187,6 +225,7 @@ final class TSDemuxer {
     func flush() {
         if videoPES.started { completeVideoPES(videoPES.bytes); videoPES = PESAccumulator() }
         if audioPES.started { completeAudioPES(audioPES.bytes); audioPES = PESAccumulator() }
+        for stream in subtitleStreams.values { stream.teletext?.flush() }
     }
 
     // MARK: - PSI
@@ -221,10 +260,32 @@ final class TSDemuxer {
         }
     }
 
+    /// Collects the programme map until it is complete. A channel with several
+    /// sound tracks and subtitles needs more than one packet for it, and the
+    /// subtitles are usually listed last.
+    private func collectPMT(_ packet: TSPacket) -> [UInt8]? {
+        let continuous = validateContinuity(packet)
+        if packet.payloadUnitStart {
+            pmtSection = sectionPayload(packet).map(Array.init) ?? []
+        } else if continuous, !pmtSection.isEmpty {
+            pmtSection += packet.payload
+        } else {
+            pmtSection.removeAll()
+        }
+        guard pmtSection.count >= 3 else { return nil }
+        guard pmtSection[0] == 0x02 else {               // table_id == PMT
+            pmtSection.removeAll()
+            return nil
+        }
+        let length = 3 + ((Int(pmtSection[1] & 0x0F) << 8) | Int(pmtSection[2]))
+        guard pmtSection.count >= length else { return nil }
+        defer { pmtSection.removeAll() }
+        return Array(pmtSection.prefix(length))
+    }
+
     private func parsePMT(_ packet: TSPacket) {
-        guard videoPID == nil, audioPID == nil, let section = sectionPayload(packet) else { return }
-        let b = Array(section)
-        guard b.count >= 12, b[0] == 0x02 else { return } // table_id == PMT
+        guard videoPID == nil, audioPID == nil, let b = collectPMT(packet) else { return }
+        guard b.count >= 12 else { return }
 
         let sectionLength = (Int(b[1] & 0x0F) << 8) | Int(b[2])
         let programInfoLength = (Int(b[10] & 0x0F) << 8) | Int(b[11])
@@ -274,20 +335,152 @@ final class TSDemuxer {
                 }
             }
 
+            if streamType == 0x06 { addSubtitles(pid: elementaryPID, descriptors: Array(descriptors)) }
+
             i = descStart + esInfoLength
+        }
+
+        if let chosen = audioStreams.first(where: { $0.pid == chosenAudioPID }) {
+            audioPID = chosen.pid
+            audioCodec = chosen.codec
+            audioLATM = chosen.latm
         }
 
         delegate?.demuxer(self, didIdentifyStreamsHasVideo: videoPID != nil, hasAudio: audioPID != nil)
         delegate?.demuxer(self, didUpdateAudioTracks: audioStreams.map(\.track),
                           selected: audioPID.map(Int.init))
+        reportSubtitleTracks()
+    }
+
+    // MARK: - Subtitles
+
+    /// Reads the descriptors that announce subtitles: DVB (0x59) and teletext
+    /// (0x56), each with a list of languages and pages.
+    private func addSubtitles(pid: UInt16, descriptors d: [UInt8]) {
+        var i = 0
+        while i + 2 <= d.count {
+            let tag = d[i], start = i + 2, end = start + Int(d[i + 1])
+            guard end <= d.count else { break }
+            if tag == 0x59 {
+                let stream = SubtitleStream()
+                for entry in stride(from: start, to: end - 7, by: 8) {
+                    let type = d[entry + 3]
+                    let composition = UInt16(d[entry + 4]) << 8 | UInt16(d[entry + 5])
+                    let ancillary = UInt16(d[entry + 6]) << 8 | UInt16(d[entry + 7])
+                    let track = TStreamSubtitleTrack(
+                        id: Self.subtitleID(pid: pid, page: Int(composition)),
+                        language: Self.language(d[entry..<(entry + 3)]),
+                        format: .dvb,
+                        isForHardOfHearing: (0x20...0x25).contains(type))
+                    guard !subtitleTracks.contains(where: { $0.id == track.id }) else { continue }
+                    subtitleTracks.append(track)
+                    stream.dvb.append(DVBSubtitleDecoder(track: track.id, compositionPage: composition,
+                                                         ancillaryPage: ancillary))
+                }
+                if !stream.dvb.isEmpty { subtitleStreams[pid] = stream }
+            } else if tag == 0x56 {
+                var announced: Set<Int> = []
+                for entry in stride(from: start, to: end - 4, by: 5) {
+                    // 2 is a subtitle page, 5 one for the hard of hearing; the
+                    // others are the magazine's ordinary pages.
+                    let type = d[entry + 3] >> 3
+                    guard type == 2 || type == 5 else { continue }
+                    let magazine = d[entry + 3] & 7 == 0 ? 8 : Int(d[entry + 3] & 7)
+                    let page = magazine << 8 | Int(d[entry + 4])
+                    guard announced.insert(page).inserted else { continue }
+                    subtitleTracks.append(TStreamSubtitleTrack(
+                        id: Self.subtitleID(pid: pid, page: page),
+                        language: Self.language(d[entry..<(entry + 3)]),
+                        format: .teletext(page: String(page, radix: 16)),
+                        isForHardOfHearing: type == 5))
+                }
+                let stream = SubtitleStream()
+                stream.teletext = makeTeletextDecoder(pid: pid, announced: announced)
+                subtitleStreams[pid] = stream
+            }
+            i = end
+        }
+    }
+
+    private func makeTeletextDecoder(pid: UInt16, announced: Set<Int>) -> TeletextSubtitleDecoder {
+        let decoder = TeletextSubtitleDecoder(announced: announced)
+        decoder.onPage = { [weak self] page in
+            guard let self else { return }
+            let id = Self.subtitleID(pid: pid, page: page)
+            guard !(self.subtitleTracks + self.discoveredTracks).contains(where: { $0.id == id }) else { return }
+            TStreamDiagnostics.log("demux: teletext page \(String(page, radix: 16)) carries subtitles")
+            self.discoveredTracks.append(TStreamSubtitleTrack(
+                id: id, language: nil, format: .teletext(page: String(page, radix: 16))))
+            self.reportSubtitleTracks()
+        }
+        decoder.onCue = { [weak self] page, pts, end, content in
+            guard let self else { return }
+            self.delegate?.demuxer(self, didProduceSubtitle: SubtitleCue(
+                track: Self.subtitleID(pid: pid, page: page), pts: pts, end: end, content: content))
+        }
+        return decoder
+    }
+
+    private func reportSubtitleTracks() {
+        let tracks = subtitleTracks + discoveredTracks
+        guard !tracks.isEmpty else { return }
+        TStreamDiagnostics.log("demux: subtitles " + tracks.map {
+            "\($0.language ?? "?") \($0.format)"
+        }.joined(separator: ", "))
+        delegate?.demuxer(self, didUpdateSubtitleTracks: tracks)
+    }
+
+    private static func subtitleID(pid: UInt16, page: Int) -> Int { Int(pid) << 16 | page }
+
+    private static func language(_ bytes: ArraySlice<UInt8>) -> String? {
+        let code = String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces)
+        return code?.isEmpty == false ? code : nil
+    }
+
+    /// Subtitles are sparse, so a packet has to be finished by its own length.
+    /// Waiting for the next one to start would show each a whole subtitle late.
+    private func accumulateSubtitle(_ packet: TSPacket, stream: SubtitleStream, continuityOK: Bool) {
+        if packet.payloadUnitStart {
+            stream.pes.bytes.removeAll(keepingCapacity: true)
+            stream.pes.started = true
+        } else if !continuityOK {
+            stream.pes.started = false
+        }
+        guard stream.pes.started else { return }
+        stream.pes.bytes.append(contentsOf: packet.payload)
+
+        let b = stream.pes.bytes
+        guard b.count >= 6 else { return }
+        let length = 6 + (Int(b[4]) << 8 | Int(b[5]))
+        guard length > 6, b.count >= length else { return }
+        stream.pes.started = false
+        completeSubtitle(Array(b.prefix(length)), stream: stream)
+    }
+
+    private func completeSubtitle(_ bytes: [UInt8], stream: SubtitleStream) {
+        guard let header = parsePESHeader(bytes) else { return }
+        // Teletext may come without a timestamp, or with one from a clock of
+        // its own. The picture arriving alongside is the best stand-in.
+        var pts = header.pts
+        let distance = pts > latestVideoPTS ? pts - latestVideoPTS : latestVideoPTS - pts
+        if pts == 0 || (latestVideoPTS > 0 && distance > 10 * 90_000) { pts = latestVideoPTS }
+        guard pts > 0 else { return }
+
+        let payload = Array(bytes[header.payloadOffset...])
+        stream.teletext?.decode(payload, pts: pts)
+        for decoder in stream.dvb {
+            guard let cue = decoder.decode(payload, pts: pts) else { continue }
+            delegate?.demuxer(self, didProduceSubtitle: cue)
+        }
     }
 
     /// Switches which sound track is demuxed. Everything decoded from the old
     /// one is dropped: a half-finished PES of AC-3 is not the start of an AAC
     /// one, and the format has to be announced again for the new codec.
     func selectAudioTrack(id: Int) {
-        guard let stream = audioStreams.first(where: { Int($0.pid) == id }),
-              stream.pid != audioPID else { return }
+        guard let stream = audioStreams.first(where: { Int($0.pid) == id }) else { return }
+        chosenAudioPID = stream.pid
+        guard stream.pid != audioPID else { return }
 
         if let previous = audioPID { lastContinuity[previous] = nil }
         audioPID = stream.pid
@@ -466,6 +659,7 @@ final class TSDemuxer {
 
     private func completeVideoPES(_ bytes: [UInt8]) {
         guard let header = parsePESHeader(bytes) else { return }
+        if header.pts > 0 { latestVideoPTS = header.pts }
         let elementary = Array(bytes[header.payloadOffset...])
         if rawVideoMode, let codec = videoCodec {
             delegate?.demuxer(self, didProduceRawVideo: Data(elementary), codec: codec,

@@ -62,6 +62,13 @@ public final class TStreamPlayerHandle {
         player?.selectAudioTrack(id: id)
     }
 
+    /// Show a subtitle track, by `TStreamSubtitleTrack.id`, or none. Stays in
+    /// effect through seeks. Subtitles are drawn in the view, so they are not
+    /// part of the Picture in Picture window.
+    public func selectSubtitleTrack(id: Int?) {
+        player?.selectSubtitleTrack(id: id)
+    }
+
     // MARK: - Picture in Picture
 
     #if os(iOS) || os(macOS)
@@ -100,6 +107,8 @@ public struct TStreamPlayerView: View {
     private var onReady: (() -> Void)?
     private var onAudioOnly: (() -> Void)?
     private var onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?
+    private var onSubtitleTracks: (([TStreamSubtitleTrack]) -> Void)?
+    private var subtitleInset: CGFloat = 0
     private var onProgress: ((TimeInterval) -> Void)?
     private var onDuration: ((TimeInterval) -> Void)?
     private var onBuffering: ((Bool) -> Void)?
@@ -197,6 +206,26 @@ public struct TStreamPlayerView: View {
     ) -> TStreamPlayerView {
         var copy = self
         copy.onAudioTracks = handler
+        return copy
+    }
+
+    /// Reports the subtitle tracks the stream offers, on the main thread. Not
+    /// called for a stream without any, and called again when a teletext page
+    /// turns out to carry subtitles nobody announced. Nothing is shown until
+    /// `TStreamPlayerHandle.selectSubtitleTrack(id:)`.
+    public func onSubtitleTracks(
+        _ handler: @escaping ([TStreamSubtitleTrack]) -> Void
+    ) -> TStreamPlayerView {
+        var copy = self
+        copy.onSubtitleTracks = handler
+        return copy
+    }
+
+    /// Keeps subtitles clear of controls the host shows over the bottom of the
+    /// view. Set it back to 0 when they are hidden.
+    public func subtitleInset(bottom: CGFloat) -> TStreamPlayerView {
+        var copy = self
+        copy.subtitleInset = bottom
         return copy
     }
 
@@ -301,7 +330,9 @@ public struct TStreamPlayerView: View {
                                 autoPlay: autoPlay,
                                 isPaused: isPaused, handle: handle, onError: onError,
                                 onReady: onReady, onAudioOnly: onAudioOnly,
-                                onAudioTracks: onAudioTracks, onProgress: onProgress,
+                                onAudioTracks: onAudioTracks,
+                                onSubtitleTracks: onSubtitleTracks,
+                                subtitleInset: subtitleInset, onProgress: onProgress,
                                 onDuration: onDuration,
                                 onBuffering: onBuffering,
                                 onEnded: onEnded,
@@ -330,6 +361,8 @@ private struct _TStreamPlayerContainer: View {
     let onReady: (() -> Void)?
     let onAudioOnly: (() -> Void)?
     let onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?
+    let onSubtitleTracks: (([TStreamSubtitleTrack]) -> Void)?
+    let subtitleInset: CGFloat
     let onProgress: ((TimeInterval) -> Void)?
     let onDuration: ((TimeInterval) -> Void)?
     let onBuffering: ((Bool) -> Void)?
@@ -349,6 +382,8 @@ private struct _TStreamPlayerContainer: View {
             Color.black
             if let player = model.player {
                 DisplayLayerView(layer: player.displayLayer)
+                SubtitleOverlay(frame: model.subtitle, videoSize: model.videoSize,
+                                bottomInset: subtitleInset)
             }
         }
         .onAppear {
@@ -358,6 +393,7 @@ private struct _TStreamPlayerContainer: View {
                             autoPlay: autoPlay,
                             onError: onError, onReady: onReady, onAudioOnly: onAudioOnly,
                             onAudioTracks: onAudioTracks,
+                            onSubtitleTracks: onSubtitleTracks,
                             onProgress: onProgress,
                             onDuration: onDuration,
                             onBuffering: onBuffering,
@@ -390,6 +426,8 @@ private struct _TStreamPlayerContainer: View {
 
 private final class PlayerModel: ObservableObject {
     @Published private(set) var player: TStreamSampleBufferPlayer?
+    @Published private(set) var subtitle: SubtitleFrame?
+    @Published private(set) var videoSize = CGSize.zero
 
     func configure(url: URL, headers: [String: String], credential: URLCredential?,
                    followsGrowingFile: Bool,
@@ -398,6 +436,7 @@ private final class PlayerModel: ObservableObject {
                    onError: ((TStreamError) -> Void)?, onReady: (() -> Void)?,
                    onAudioOnly: (() -> Void)?,
                    onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?,
+                   onSubtitleTracks: (([TStreamSubtitleTrack]) -> Void)?,
                    onProgress: ((TimeInterval) -> Void)?,
                    onDuration: ((TimeInterval) -> Void)?,
                    onBuffering: ((Bool) -> Void)?,
@@ -426,6 +465,9 @@ private final class PlayerModel: ObservableObject {
             onAudioOnly?()
         }
         player.onAudioTracks = onAudioTracks
+        player.onSubtitleTracks = onSubtitleTracks
+        player.onSubtitle = { [weak self] frame in self?.subtitle = frame }
+        player.onVideoSize = { [weak self] size in self?.videoSize = size }
         player.onProgress = onProgress
         player.onDuration = onDuration
         player.onBufferingChange = onBuffering
@@ -479,6 +521,7 @@ private final class PlayerModel: ObservableObject {
         #endif
         player?.stop()
         player = nil
+        subtitle = nil
     }
 }
 

@@ -22,6 +22,15 @@ final class TStreamSampleBufferPlayer: NSObject {
     /// The sound tracks the stream offers and which one is playing, on the main
     /// thread. Sent once the programme map is parsed, and again after a switch.
     var onAudioTracks: (([TStreamAudioTrack], Int?) -> Void)?
+    /// The subtitle tracks the stream offers, on the main thread. None is shown
+    /// until `selectSubtitleTrack(id:)`.
+    var onSubtitleTracks: (([TStreamSubtitleTrack]) -> Void)?
+    /// What to draw over the picture right now, on the main thread; nil takes
+    /// it off again.
+    var onSubtitle: ((SubtitleFrame?) -> Void)?
+    /// Shape of the picture in square pixels, on the main thread. Subtitles are
+    /// placed relative to it, not to the view around it.
+    var onVideoSize: ((CGSize) -> Void)?
     /// Reports elapsed playback seconds (relative to the first frame) ~4×/sec
     /// once the clock is running. Delivered on the main thread.
     var onProgress: ((TimeInterval) -> Void)?
@@ -176,6 +185,16 @@ final class TStreamSampleBufferPlayer: NSObject {
     /// the button it draws. Called on `renderQueue`.
     var onPlaybackStateChange: (() -> Void)?
 
+    // Subtitles. All on `renderQueue`.
+    private var subtitles = SubtitleTimeline()
+    private var selectedSubtitleTrack: Int?
+    private var shownSubtitle: SubtitleCue?
+    private var subtitleTimer: DispatchSourceTimer?
+    /// How far back subtitles are kept: as far as the live buffer rewinds, or
+    /// just enough for a recording, which is read again after a seek.
+    private let subtitleHistory: UInt64
+    private var videoSize = CGSize.zero
+
     // Whether each renderer currently has an active media-data request. We arm
     // it only while there is data to drain and stop when empty — otherwise the
     // renderer calls the (empty) block in a tight loop and pins a CPU core.
@@ -248,7 +267,8 @@ final class TStreamSampleBufferPlayer: NSObject {
                     maximumDuration: timeshift.maximumDuration,
                     maximumBytes: timeshift.maximumBytes,
                     directory: timeshift.storageDirectory))
-            self.init(source: wrapper, timeshift: wrapper)
+            self.init(source: wrapper, timeshift: wrapper,
+                      subtitleHistory: timeshift.maximumDuration + 60)
         } else {
             self.init(source: http, timeshift: nil)
             // Only takes effect for a recording: `checkUnderrun` skips anything
@@ -257,8 +277,10 @@ final class TStreamSampleBufferPlayer: NSObject {
         }
     }
 
-    init(source: MediaSource, timeshift: TimeshiftMediaSource? = nil) {
+    init(source: MediaSource, timeshift: TimeshiftMediaSource? = nil,
+         subtitleHistory: TimeInterval = 60) {
         self.source = source
+        self.subtitleHistory = UInt64(subtitleHistory * 90_000)
         self.timeshift = timeshift
         super.init()
 
@@ -282,6 +304,7 @@ final class TStreamSampleBufferPlayer: NSObject {
     deinit {
         statusTimer?.cancel()
         underrunTimer?.cancel()
+        subtitleTimer?.cancel()
         if let progressObserver { synchronizer.removeTimeObserver(progressObserver) }
         displayLayer.stopRequestingMediaData()
         audioRenderer.stopRequestingMediaData()
@@ -348,6 +371,43 @@ final class TStreamSampleBufferPlayer: NSObject {
             self.audioQueue.removeAll()
             self.audioFormatDesc = nil
         }
+    }
+
+    // MARK: - Subtitles
+
+    /// Show a subtitle track, or none.
+    func selectSubtitleTrack(id: Int?) {
+        renderQueue.async { [weak self] in
+            guard let self, !self.stopped, self.selectedSubtitleTrack != id else { return }
+            self.selectedSubtitleTrack = id
+            self.subtitleTimer?.cancel()
+            self.subtitleTimer = nil
+            if id != nil {
+                let timer = DispatchSource.makeTimerSource(queue: self.renderQueue)
+                timer.schedule(deadline: .now(), repeating: 0.05, leeway: .milliseconds(10))
+                timer.setEventHandler { [weak self] in self?.updateSubtitle() }
+                self.subtitleTimer = timer
+                timer.resume()
+            }
+            self.updateSubtitle()
+        }
+    }
+
+    /// On `renderQueue`. Follows the playback clock, so a pause keeps the
+    /// subtitle up and a rewind brings the old ones back.
+    private func updateSubtitle() {
+        var cue: SubtitleCue?
+        if let track = selectedSubtitleTrack, clockStarted, !stopped {
+            let time = CMTimeGetSeconds(synchronizer.currentTime())
+            if time > 0 { cue = subtitles.cue(track: track, at: UInt64(time * 90_000)) }
+        }
+        guard cue != shownSubtitle else { return }
+        // The same subtitle sent again is not a change worth redrawing.
+        let isRepeat = cue?.content == shownSubtitle?.content
+        shownSubtitle = cue
+        guard !isRepeat else { return }
+        let frame = cue.flatMap { SubtitleFrame($0.content) }
+        DispatchQueue.main.async { [weak self] in self?.onSubtitle?(frame) }
     }
 
     // MARK: - Background audio
@@ -608,6 +668,10 @@ final class TStreamSampleBufferPlayer: NSObject {
         sourceFinished = false
         reportedEnd = false
         discardingUntilSeek = true
+        // A recording is read again from the new position; the live buffer is
+        // not, so its subtitles have to stay.
+        if timeshift == nil { subtitles.removeAll() }
+        updateSubtitle()
     }
 
     func stop() {
@@ -618,6 +682,9 @@ final class TStreamSampleBufferPlayer: NSObject {
         renderQueue.async {
             guard !self.stopped else { return }
             self.stopped = true
+            self.subtitleTimer?.cancel()
+            self.subtitleTimer = nil
+            self.subtitles.removeAll()
             if let observer = self.progressObserver {
                 self.synchronizer.removeTimeObserver(observer)
                 self.progressObserver = nil
@@ -901,6 +968,26 @@ extension TStreamSampleBufferPlayer: MediaSourceDelegate {
         DispatchQueue.main.async { [weak self] in self?.onAudioTracks?(tracks, selected) }
     }
 
+    func mediaSource(_ s: MediaSource, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack]) {
+        DispatchQueue.main.async { [weak self] in self?.onSubtitleTracks?(tracks) }
+    }
+
+    func mediaSource(_ s: MediaSource, didProduceSubtitle cue: SubtitleCue) {
+        renderQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            // Still from before the seek. The live buffer keeps recording
+            // through one, so there it counts.
+            if self.discardingUntilSeek, self.timeshift == nil { return }
+            self.subtitles.insert(cue)
+            if self.clockStarted {
+                let time = CMTimeGetSeconds(self.synchronizer.currentTime()) * 90_000
+                if time > Double(self.subtitleHistory) {
+                    self.subtitles.removeCues(endingBefore: UInt64(time) - self.subtitleHistory)
+                }
+            }
+        }
+    }
+
     func mediaSourceDidFinish(_ s: MediaSource) {
         renderQueue.async { [weak self] in self?.sourceFinished = true }
     }
@@ -960,10 +1047,20 @@ extension TStreamSampleBufferPlayer: MediaSourceDelegate {
         if streamStartPTS == nil { streamStartPTS = pts }
         if firstPTS == nil { firstPTS = pts }
         latestPTS = pts
+        noteVideoSize(sample)
         videoQueue.append(sample)
         armVideo()
         startClockIfReady()
         updateBackpressure()
+    }
+
+    private func noteVideoSize(_ sample: CMSampleBuffer) {
+        guard let description = CMSampleBufferGetFormatDescription(sample) else { return }
+        let size = CMVideoFormatDescriptionGetPresentationDimensions(
+            description, usePixelAspectRatio: true, useCleanAperture: false)
+        guard size != videoSize else { return }
+        videoSize = size
+        DispatchQueue.main.async { [weak self] in self?.onVideoSize?(size) }
     }
 
     /// On `audioRenderQueue`. `audioGateOpen` stands in for `sawVideo` +

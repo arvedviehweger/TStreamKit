@@ -71,6 +71,11 @@ protocol MediaSourceDelegate: AnyObject {
     /// The sound tracks on offer, and which one is playing.
     func mediaSource(_ source: MediaSource, didUpdateAudioTracks tracks: [TStreamAudioTrack],
                      selected: Int?)
+    /// The subtitle tracks on offer. Sent again when another one turns up.
+    func mediaSource(_ source: MediaSource, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack])
+    /// A subtitle, stamped with when to show it. Arrives as soon as it is
+    /// received, for every track, also while an older position is replayed.
+    func mediaSource(_ source: MediaSource, didProduceSubtitle cue: SubtitleCue)
     /// The recording's real extent, read from its own timestamps: the first
     /// one (90 kHz) and the seconds from there to the last. Sent again as a
     /// growing file gets longer.
@@ -80,6 +85,8 @@ protocol MediaSourceDelegate: AnyObject {
 }
 
 extension MediaSourceDelegate {
+    func mediaSource(_ source: MediaSource, didUpdateSubtitleTracks tracks: [TStreamSubtitleTrack]) {}
+    func mediaSource(_ source: MediaSource, didProduceSubtitle cue: SubtitleCue) {}
     func mediaSource(_ source: MediaSource, didMeasureTimeline start: UInt64, duration: Double) {}
     func mediaSourceDidFinish(_ source: MediaSource) {}
 }

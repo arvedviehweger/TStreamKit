@@ -17,8 +17,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   too. The handle's reference is now weak, teardown invalidates the controller
   outright, and the automatic start is only armed once a first frame has
   played and the stream is known to carry video.
+- A chosen sound track was lost on every seek in a recording.
+- Programme maps longer than one transport packet were cut off after the first,
+  which could hide sound tracks on channels with many of them.
 
 ### Added
+- Subtitles from MPEG-TS: DVB subtitles and teletext subtitle pages, including
+  teletext pages the broadcaster never announced. `onSubtitleTracks` reports
+  the tracks, `TStreamPlayerHandle.selectSubtitleTrack(id:)` shows one. They
+  follow the playback clock, so pausing, rewinding and seeking keep them in
+  step. `subtitleInset(bottom:)` lifts them above the host's controls. They are drawn in the view and therefore missing from the Picture in
+  Picture window; Matroska and MP4 report no subtitle tracks.
 - Sound-track selection. The MPEG-TS demuxer now reports every audio stream the
   programme map lists rather than only the one it picked, with the language and
   audio type from the ISO 639 descriptor — so audio description and

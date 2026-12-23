@@ -171,6 +171,12 @@ extension HTTPMediaSource: StreamDemuxerOutput {
     func demuxerDidUpdateAudioTracks(_ tracks: [TStreamAudioTrack], selected: Int?) {
         delegate?.mediaSource(self, didUpdateAudioTracks: tracks, selected: selected)
     }
+    func demuxerDidUpdateSubtitleTracks(_ tracks: [TStreamSubtitleTrack]) {
+        delegate?.mediaSource(self, didUpdateSubtitleTracks: tracks)
+    }
+    func demuxerDidProduceSubtitle(_ cue: SubtitleCue) {
+        delegate?.mediaSource(self, didProduceSubtitle: cue)
+    }
     func demuxerDidFail(_ error: TStreamError) {
         fail(error)
     }
