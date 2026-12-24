@@ -7,19 +7,6 @@ import UIKit
 import AppKit
 #endif
 
-/// A SwiftUI view that plays an HTTP MPEG-TS stream through the TStream pipeline.
-///
-/// Internally it decodes the demuxed access units directly through an
-/// `AVSampleBufferDisplayLayer` whose VideoToolbox session we control — this
-/// recovers from the open-GOP / non-IDR broadcast streams that derail AVPlayer.
-///
-/// ```swift
-/// struct PlayerScreen: View {
-///     var body: some View {
-///         TStreamPlayerView(url: URL(string: "http://server:9981/stream/channel/1")!)
-///     }
-/// }
-/// ```
 /// An imperative handle for actions that are events rather than state — chiefly
 /// seeking. Create one in the host (`@State`), pass it via `.handle(_:)`, and
 /// call `seek(toFraction:)` in response to user scrubbing.
@@ -94,6 +81,19 @@ public final class TStreamPlayerHandle {
     #endif
 }
 
+/// A SwiftUI view that plays an HTTP MPEG-TS stream through the TStream pipeline.
+///
+/// Internally it decodes the demuxed access units directly through an
+/// `AVSampleBufferDisplayLayer` whose VideoToolbox session we control — this
+/// recovers from the open-GOP / non-IDR broadcast streams that derail AVPlayer.
+///
+/// ```swift
+/// struct PlayerScreen: View {
+///     var body: some View {
+///         TStreamPlayerView(url: URL(string: "http://server:9981/stream/channel/1")!)
+///     }
+/// }
+/// ```
 public struct TStreamPlayerView: View {
     private let url: URL
     private let headers: [String: String]
@@ -149,11 +149,6 @@ public struct TStreamPlayerView: View {
         return copy
     }
 
-    /// Reports elapsed playback seconds (relative to the first frame) on the main
-    /// thread, ~4×/second while playing.
-    /// The recording's real length, read from the timestamps in the file. Only
-    /// MPEG-TS recordings report it; it arrives shortly after playback starts
-    /// and again as a recording that is still running grows.
     /// A recording ran out of data and playback is waiting for more (true), or
     /// has enough again and plays on (false). For a loading indicator.
     public func onBuffering(_ handler: @escaping (Bool) -> Void) -> TStreamPlayerView {
@@ -170,12 +165,17 @@ public struct TStreamPlayerView: View {
         return copy
     }
 
+    /// The recording's real length, read from the timestamps in the file. Only
+    /// MPEG-TS recordings report it; it arrives shortly after playback starts
+    /// and again as a recording that is still running grows.
     public func onDuration(_ handler: @escaping (TimeInterval) -> Void) -> TStreamPlayerView {
         var copy = self
         copy.onDuration = handler
         return copy
     }
 
+    /// Reports elapsed playback seconds (relative to the first frame) on the main
+    /// thread, ~4×/second while playing.
     public func onProgress(_ handler: @escaping (TimeInterval) -> Void) -> TStreamPlayerView {
         var copy = self
         copy.onProgress = handler
@@ -229,17 +229,6 @@ public struct TStreamPlayerView: View {
         return copy
     }
 
-    /// Credentials for an HTTP auth challenge.
-    ///
-    /// An `Authorization` header passed to `init` covers Basic and saves a round
-    /// trip, but a server configured for Digest never accepts it: it answers
-    /// `401` and closes the connection, which arrives as a transport failure
-    /// rather than as an auth error. Give the credentials here and the challenge
-    /// is answered properly, whichever scheme the server asks for.
-    /// The URL is a recording that is still being written. Reaching the end of
-    /// the bytes available so far waits and continues instead of finishing, so a
-    /// recording can be watched from the start while it runs. Call
-    /// `TStreamPlayerHandle.endGrowingFile()` once it is complete.
     /// The URL is a recording on a server rather than a live stream. It is
     /// fetched as several ranges at once: tvheadend serves a file at about the
     /// pace of one connection, which for HD is barely the bitrate. Needs a
@@ -250,12 +239,23 @@ public struct TStreamPlayerView: View {
         return copy
     }
 
+    /// The URL is a recording that is still being written. Reaching the end of
+    /// the bytes available so far waits and continues instead of finishing, so a
+    /// recording can be watched from the start while it runs. Call
+    /// `TStreamPlayerHandle.endGrowingFile()` once it is complete.
     public func followsGrowingFile(_ value: Bool) -> TStreamPlayerView {
         var copy = self
         copy.followsGrowingFile = value
         return copy
     }
 
+    /// Credentials for an HTTP auth challenge.
+    ///
+    /// An `Authorization` header passed to `init` covers Basic and saves a round
+    /// trip, but a server configured for Digest never accepts it: it answers
+    /// `401` and closes the connection, which arrives as a transport failure
+    /// rather than as an auth error. Give the credentials here and the challenge
+    /// is answered properly, whichever scheme the server asks for.
     public func credential(_ credential: URLCredential?) -> TStreamPlayerView {
         var copy = self
         copy.credential = credential
