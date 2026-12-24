@@ -38,7 +38,11 @@ handle.
   - [SwiftUI](#swiftui)
   - [View modifiers](#view-modifiers)
   - [Seeking & progress (recordings)](#seeking--progress-recordings)
+  - [Recordings on a server](#recordings-on-a-server)
   - [Pausing & rewinding live TV](#pausing--rewinding-live-tv)
+  - [Sound tracks & subtitles](#sound-tracks--subtitles)
+  - [Picture in Picture & background audio](#picture-in-picture--background-audio)
+  - [Authentication](#authentication)
   - [UIKit](#uikit)
   - [AppKit](#appkit)
   - [Diagnostics](#diagnostics)
@@ -91,7 +95,7 @@ and outputs zero-copy I420 frames straight into the display layer.
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/arvedviehweger/TStreamKit.git", from: "1.0.0")
+.package(url: "https://github.com/arvedviehweger/TStreamKit.git", from: "1.3.0")
 ```
 
 The package vendors prebuilt **dynamic** FFmpeg `xcframework`s under
@@ -104,9 +108,10 @@ inside FFmpeg symbolicate down to function and line.
 
 ## Usage
 
-The whole public API is one SwiftUI view, `TStreamPlayerView`, plus a small
-imperative `TStreamPlayerHandle` for seeking. Everything below builds on those
-two types.
+The public API centres on one SwiftUI view, `TStreamPlayerView`, and an
+imperative `TStreamPlayerHandle` for actions: seeking, rewinding live TV,
+choosing sound and subtitle tracks, and Picture in Picture. Everything below
+builds on those two types.
 
 ### SwiftUI
 
@@ -118,7 +123,7 @@ struct PlayerScreen: View {
     let url = URL(string: "http://192.168.1.10:8080/stream.ts")!
 
     var body: some View {
-        TStreamPlayerView(url: url, headers: ["Authorization": "Basic …"])
+        TStreamPlayerView(url: url)
             .onReadyToPlay { print("playing") }
             .onPlaybackError { error in print("TStreamKit error:", error) }
             .ignoresSafeArea()
@@ -135,8 +140,8 @@ Initializer parameters:
 
 | Parameter  | Type                  | Default | Meaning                                              |
 |------------|-----------------------|---------|------------------------------------------------------|
-| `url`      | `URL`                 | —       | HTTP(S) MPEG-TS endpoint.                            |
-| `headers`  | `[String: String]`    | `[:]`   | Extra HTTP request headers, e.g. `Authorization`.    |
+| `url`      | `URL`                 | —       | HTTP(S) stream or recording, or a local `file:` URL. |
+| `headers`  | `[String: String]`    | `[:]`   | Extra HTTP request headers.                          |
 | `autoPlay` | `Bool`                | `true`  | Start on appear. Pass `false` to defer playback.     |
 
 > **Reloading a stream:** to switch URLs or restart, give the view a changing
@@ -147,15 +152,51 @@ Initializer parameters:
 Each modifier returns a new `TStreamPlayerView`, so they chain. All callbacks
 fire on the **main thread**.
 
-| Modifier                       | Purpose                                                                 |
-|--------------------------------|-------------------------------------------------------------------------|
-| `.onReadyToPlay { }`           | Called once when the clock starts and the first frame is on screen.     |
-| `.onPlaybackError { error }`   | Delivers a [`TStreamError`](Sources/TStreamKit/TStreamError.swift).     |
-| `.onProgress { seconds }`      | Elapsed seconds since the first frame, ~4×/second while playing.        |
-| `.paused(_ value: Bool)`       | Freeze (`true`) / resume (`false`) video **and** audio.                 |
-| `.handle(_ handle:)`           | Attach a `TStreamPlayerHandle` for imperative seeking (see below).      |
-| `.timeshift(_ configuration:)` | Record the live stream to a disk ring so it can be paused and rewound.  |
-| `.onTimeshiftStatus { status }`| Buffer state twice a second: delay behind live, how far back you can go.|
+**Playback**
+
+| Modifier | Purpose |
+|---|---|
+| `.paused(_ value:)` | Freeze (`true`) / resume (`false`) video **and** audio. |
+| `.handle(_ handle:)` | Attach a `TStreamPlayerHandle` for imperative actions. |
+| `.credential(_ credential:)` | Answer Basic and Digest auth challenges. |
+| `.onReadyToPlay { }` | The first frame is on screen and the clock runs. Called again after a seek. |
+| `.onPlaybackError { error }` | Delivers a [`TStreamError`](Sources/TStreamKit/TStreamError.swift). |
+| `.onProgress { seconds }` | Elapsed seconds since the first frame, ~4×/second while playing. |
+| `.onAudioOnly { }` | The stream has no video, e.g. a radio channel. Called before playback starts. |
+
+**Recordings**
+
+| Modifier | Purpose |
+|---|---|
+| `.recording(_ value:)` | The URL is a recording on a server; fetch it in parallel ranges. |
+| `.followsGrowingFile(_ value:)` | The recording is still being written; wait for more at its end. |
+| `.onDuration { seconds }` | Length measured from the file's timestamps (MPEG-TS only). |
+| `.onBuffering { isWaiting }` | Playback ran out of data (`true`) or plays on (`false`). |
+| `.onEnded { }` | The recording played to its end. |
+
+**Live buffer**
+
+| Modifier | Purpose |
+|---|---|
+| `.timeshift(_ configuration:)` | Record the live stream to a disk ring so it can be paused and rewound. |
+| `.onTimeshiftStatus { status }` | Twice a second: delay behind live, how far back you can go. |
+
+**Sound tracks and subtitles**
+
+| Modifier | Purpose |
+|---|---|
+| `.onAudioTracks { tracks, selected in }` | The sound tracks on offer and the id of the one playing. |
+| `.onSubtitleTracks { tracks }` | The subtitle tracks on offer. |
+| `.subtitleInset(bottom:)` | Keep subtitles clear of your own controls. |
+
+**Picture in Picture and background**
+
+| Modifier | Purpose |
+|---|---|
+| `.pictureInPicture(_ enabled:, automatically:)` | Allow the floating window (iOS, macOS). |
+| `.onPictureInPictureChange { isActive }` | The window opened or closed. |
+| `.onSkipRequest { seconds }` | A skip button in the window was pressed. |
+| `.videoSuspended(_ suspended:)` | Turn the picture off while the sound keeps playing. |
 
 ```swift
 struct PlayerScreen: View {
@@ -181,43 +222,88 @@ struct PlayerScreen: View {
 
 ### Seeking & progress (recordings)
 
-For **recordings** (a finite MPEG-TS file/endpoint with a known length) you can
-scrub. Seeking is *approximate / GOP-accurate*: it jumps to `fraction × totalBytes`,
-resyncs to the next TS packet, and resumes decoding at the next keyframe.
-Create a `TStreamPlayerHandle`, attach it with `.handle(_:)`, and call
-`seek(toFraction:)` (0…1) when the user scrubs.
+A **recording** is a finite file with a known length, so it can be scrubbed.
+Create a `TStreamPlayerHandle`, attach it with `.handle(_:)`, and seek when the
+user lets go of the slider. There are two ways to seek:
+
+- `seek(toSeconds:)` lands within about a second of the target. It works for
+  MPEG-TS once `onDuration` has reported the length, which happens shortly after
+  playback starts.
+- `seek(toFraction:)` (0…1) jumps to that share of the file's bytes and resumes
+  at the next keyframe. It is only roughly right, but needs no duration. Use it
+  until `onDuration` has reported, and for Matroska and MP4, which never do.
 
 ```swift
 struct RecordingPlayer: View {
     let url: URL
     @State private var handle = TStreamPlayerHandle()
-    @State private var elapsed: TimeInterval = 0
-    @State private var scrub: Double = 0
+    @State private var duration: TimeInterval?
+    @State private var position: TimeInterval = 0
+    @State private var isScrubbing = false
 
     var body: some View {
         VStack {
             TStreamPlayerView(url: url)
                 .handle(handle)
-                .onProgress { elapsed = $0 }
+                .onDuration { duration = $0 }
+                .onProgress { if !isScrubbing { position = $0 } }
                 .aspectRatio(16/9, contentMode: .fit)
 
-            Slider(value: $scrub, in: 0...1) { editing in
-                if !editing { handle.seek(toFraction: scrub) }  // seek on release
+            if let duration, duration > 0 {
+                Slider(value: $position, in: 0...duration) { editing in
+                    isScrubbing = editing
+                    if !editing { handle.seek(toSeconds: position) }  // on release
+                }
             }
         }
     }
 }
 ```
 
-> Live streams have no end, so `seek(toFraction:)` is a no-op until the source
-> reports a total byte count. `onProgress` reports an **absolute** offset that
-> stays correct across seeks. To rewind a *live* stream, see
-> [Pausing & rewinding live TV](#pausing--rewinding-live-tv).
+> Live streams have no end, so seeking does nothing there. `onProgress` reports
+> an **absolute** offset that stays correct across seeks. To rewind a *live*
+> stream, see [Pausing & rewinding live TV](#pausing--rewinding-live-tv).
+>
+> tvOS has no `Slider`; drive `seek(toSeconds:)` from the remote there, for
+> example with `.onMoveCommand`.
 
 A **local file** works the same way: pass a `file:` URL and TStreamKit reads it
 off disk instead of over HTTP, through the same detection and demuxers. A file
 always has a length, so a downloaded recording scrubs exactly like a streamed
 one.
+
+### Recordings on a server
+
+Some servers, tvheadend among them, send a file at about the pace of a single
+connection, which for HD is barely the bitrate. `.recording(true)` fetches it as
+several ranges at once. A server that ignores `Range` falls back to one request.
+
+A recording that is **still being written** can be watched from the start while
+it runs. With `.followsGrowingFile(true)` the player waits at the end of the
+file instead of finishing. Call `endGrowingFile()` once the recording is
+complete, so playback ends at its last byte.
+
+```swift
+struct RunningRecordingPlayer: View {
+    let url: URL
+    let isStillRecording: Bool
+    @State private var handle = TStreamPlayerHandle()
+    @State private var isBuffering = false
+
+    var body: some View {
+        TStreamPlayerView(url: url)
+            .handle(handle)
+            .recording(true)
+            .followsGrowingFile(isStillRecording)
+            .onBuffering { isBuffering = $0 }
+            .onEnded { print("finished") }
+            .overlay { if isBuffering { ProgressView() } }
+            .onChange(of: isStillRecording) { running in
+                if !running { handle.endGrowingFile() }
+            }
+    }
+}
+```
 
 ### Pausing & rewinding live TV
 
@@ -264,6 +350,115 @@ struct LivePlayer: View {
 > Rewinding lands on the nearest keyframe at or before the target — the same
 > accuracy `seek(toFraction:)` gives. Seeking further back than the buffer
 > reaches clamps to its oldest restart point.
+
+### Sound tracks & subtitles
+
+Both work for **MPEG-TS**; Matroska and MP4 report no tracks to choose from.
+
+`onAudioTracks` lists every sound track the programme carries, with its language
+(ISO 639-2, so `deu`) and a `kind` that marks audio description and mixes for
+the hard of hearing. `selectAudioTrack(id:)` switches while the picture keeps
+running.
+
+`onSubtitleTracks` lists DVB subtitles and teletext subtitle pages. Nothing is
+shown until you call `selectSubtitleTrack(id:)`, and `nil` turns subtitles off
+again. The callback can fire more than once, because a teletext page the
+broadcaster never announced is only found once it carries a subtitle. Subtitles
+follow the playback clock through pauses, rewinds and seeks.
+
+```swift
+struct TrackPlayer: View {
+    let url: URL
+    @State private var handle = TStreamPlayerHandle()
+    @State private var audioTracks: [TStreamAudioTrack] = []
+    @State private var subtitleTracks: [TStreamSubtitleTrack] = []
+    @State private var showsControls = true
+
+    var body: some View {
+        VStack {
+            TStreamPlayerView(url: url)
+                .handle(handle)
+                .onAudioTracks { tracks, _ in audioTracks = tracks }
+                .onSubtitleTracks { subtitleTracks = $0 }
+                .subtitleInset(bottom: showsControls ? 120 : 0)
+
+            ForEach(audioTracks) { track in
+                Button("\(track.language ?? "?") \(track.codecName)") {
+                    handle.selectAudioTrack(id: track.id)
+                }
+            }
+            Button("Subtitles off") { handle.selectSubtitleTrack(id: nil) }
+            ForEach(subtitleTracks) { track in
+                Button("Subtitles \(track.language ?? "?")") {
+                    handle.selectSubtitleTrack(id: track.id)
+                }
+            }
+        }
+    }
+}
+```
+
+> Subtitles are drawn in the view, so they are missing from the Picture in
+> Picture window.
+
+### Picture in Picture & background audio
+
+Both need the `audio` background mode in your app's `Info.plist` on iOS:
+
+```xml
+<key>UIBackgroundModes</key>
+<array><string>audio</string></array>
+```
+
+`.pictureInPicture(true)` lets the picture float over other apps on iOS and
+macOS. By default the window opens by itself when the app goes to the
+background; pass `automatically: false` to open it only from
+`startPictureInPicture()`. Its skip buttons arrive through `onSkipRequest`,
+because only your app knows whether to rewind a live stream or seek in a
+recording.
+
+`.videoSuspended(true)` turns the picture off and keeps the sound playing. Set
+it when the app is in the background, otherwise the sound stops with the
+picture. It is ignored while the Picture in Picture window is up.
+
+```swift
+struct FloatingPlayer: View {
+    let url: URL
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var handle = TStreamPlayerHandle()
+
+    var body: some View {
+        VStack {
+            TStreamPlayerView(url: url)
+                .handle(handle)
+                .timeshift(TStreamTimeshiftConfiguration())
+                .videoSuspended(scenePhase == .background)
+                .pictureInPicture(true)
+                .onSkipRequest { handle.skipTimeshift(by: $0) }
+
+            #if os(iOS) || os(macOS)
+            if handle.isPictureInPictureSupported {
+                Button("Picture in Picture") { handle.startPictureInPicture() }
+            }
+            #endif
+        }
+    }
+}
+```
+
+### Authentication
+
+Pass a `URLCredential` and the player answers whatever the server asks for,
+Basic or Digest:
+
+```swift
+TStreamPlayerView(url: url)
+    .credential(URLCredential(user: "user", password: "secret",
+                              persistence: .forSession))
+```
+
+An `Authorization` header in `headers` saves a round trip but only covers Basic.
+A server set up for Digest rejects it.
 
 ### UIKit
 
@@ -331,7 +526,7 @@ final class StreamViewController: UIViewController {
 
     // Rebuild the SwiftUI view whenever state (e.g. pause) changes.
     private func makePlayer() -> TStreamPlayerView {
-        TStreamPlayerView(url: url, headers: ["Authorization": "Basic …"])
+        TStreamPlayerView(url: url)
             .paused(isPaused)
             .handle(handle)
             .onReadyToPlay { [weak self] in self?.statusLabel.text = "Playing" }
@@ -418,7 +613,9 @@ being written, so a live stream has to be fragmented.
 - Both **ATSC** (US) and **DVB** (Europe) PMT signaling are recognized, including
   the DVB AC-3/E-AC-3 descriptors that don't use the ATSC stream types.
 - When a channel offers several audio tracks, Dolby is preferred
-  (E-AC-3 > AC-3 > AAC/MP2), so the surround track wins where present.
+  (E-AC-3 > AC-3 > AAC/MP2), so the surround track wins where present. The
+  viewer can pick another one, see
+  [Sound tracks & subtitles](#sound-tracks--subtitles).
 - Audio stays compressed all the way to the system renderer wherever Core Audio
   can decode it. It has no decoder for **AAC Main**, which a transcoding server
   can produce, so that arrives as PCM from `libavcodec` instead. Which path a
@@ -427,12 +624,12 @@ being written, so a live stream has to be fragmented.
 - Video is decoded in software; HEVC/UHD works but is the heaviest case.
 - Anamorphic SD aspect ratios and PAFF interlacing are handled.
 
-Seeking is supported for **recordings** (approximate, GOP-accurate — see
-[Seeking & progress](#seeking--progress-recordings)); live streams have no end
-to seek within.
+Seeking is supported for **recordings**, see
+[Seeking & progress](#seeking--progress-recordings). Live streams can be rewound
+with a [timeshift buffer](#pausing--rewinding-live-tv).
 
 **Not supported:** AC-4 (no decoder exists on Apple platforms or in FFmpeg),
-VP9, AV1, DRM/encrypted streams, and subtitles/teletext. Frame-accurate
+VP9, AV1, DRM/encrypted streams, and subtitles in Matroska or MP4. Frame-accurate
 scrubbing is out of scope — this targets live and simple recording playback, not
 a full VOD/DVR engine.
 
